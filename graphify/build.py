@@ -336,6 +336,97 @@ def _fold_also_seen(winner: dict, loser: dict) -> None:
     else:
         winner.pop("also_seen", None)
 
+
+# ── Duplicate-ID node records ─────────────────────────────────────────────────
+# Two producers can mint the same canonical id for records that are not the
+# same record: an AST definition plus a semantic mention attributed to the
+# defining file, or two semantic fragments from different documents. NetworkX
+# ``add_node`` keeps the LAST record's attributes, so a mention could overwrite
+# the definition's ``source_file``/``_origin``/``label`` and the documentation
+# displaced the code. ``build()`` runs entity dedup first, but direct
+# ``build_from_json`` callers (watch, re-cluster, diagnostics, the public API)
+# do not, so assembly itself must never let a lower tier overwrite a higher
+# one. Equal-tier duplicates keep the historical last-wins semantics, with the
+# earlier record's provenance preserved in ``merged_sources``.
+_NODE_PROVENANCE_KEYS: tuple[str, ...] = (
+    "source_file", "source_location", "label", "file_type", "_origin",
+)
+
+
+def _node_provenance(node: dict) -> dict:
+    """Scalar provenance fields of one node record, for ``merged_sources``."""
+    return {
+        key: node[key] for key in _NODE_PROVENANCE_KEYS
+        if isinstance(node.get(key), (str, int, float)) and node[key] != ""
+    }
+
+
+def _fold_node_duplicate(winner: dict, loser: dict) -> None:
+    """Merge ``loser`` into ``winner`` without losing identity or provenance."""
+    own = _node_provenance(winner)
+    record = {k: v for k, v in _node_provenance(loser).items() if own.get(k) != v}
+    if record:
+        kept = [m for m in winner.get("merged_sources", []) if isinstance(m, dict)]
+        if record not in kept:
+            winner["merged_sources"] = [*kept, record]
+    meta = loser.get("metadata")
+    if isinstance(meta, dict):
+        current = winner.get("metadata")
+        if not isinstance(current, dict):
+            current = {}
+        for key, value in meta.items():
+            current.setdefault(key, value)
+        if current:
+            winner["metadata"] = current
+    for key, value in loser.items():
+        if key in ("id", "merged_sources"):
+            continue
+        if winner.get(key) in (None, "", [], {}):
+            winner[key] = value
+
+
+def _fold_duplicate_node_records(nodes: list) -> list:
+    """Collapse node records sharing an id, preferring AST authority.
+
+    Returns a new list in first-appearance id order. A duplicate whose
+    ``_origin`` is ``ast`` always wins over a non-AST one, whatever the arrival
+    order; equal-tier duplicates keep the old last-wins attributes. In every
+    case the losing record's provenance is kept in the survivor's
+    ``merged_sources`` so a deliberate merge stays auditable.
+    """
+    out: list = []
+    position_by_id: dict = {}
+    for node in nodes:
+        if not isinstance(node, dict) or "id" not in node:
+            out.append(node)
+            continue
+        nid = node["id"]
+        try:
+            hash(nid)
+        except TypeError:
+            out.append(node)  # the insertion loop reports it
+            continue
+        if nid not in position_by_id:
+            position_by_id[nid] = len(out)
+            out.append(node)
+            continue
+        position = position_by_id[nid]
+        current = out[position]
+        current_ast = current.get("_origin") == "ast"
+        incoming_ast = node.get("_origin") == "ast"
+        if current_ast and not incoming_ast:
+            # The definition stays canonical; the mention enriches it.
+            _fold_node_duplicate(current, node)
+        else:
+            # AST beats non-AST whatever the order; equal tiers keep the
+            # historical last-wins record. Either way the incoming object is
+            # the survivor (so later in-place passes keep mutating the same
+            # object the caller holds a reference to).
+            _fold_node_duplicate(node, current)
+            out[position] = node
+    return out
+
+
 # Import-family relations whose target may legitimately be a module OUTSIDE the
 # graph (stdlib, a third-party dependency, another repo). Historically the edge
 # to such a target was dropped, which left the in-memory graph clean but let the
@@ -1347,21 +1438,33 @@ def has_parallel_links(links: "list[dict]", directed: bool = True) -> bool:
 
 
 def dedupe_nodes(nodes: list[dict]) -> list[dict]:
-    """Collapse nodes sharing an ``id``, last-writer-wins on attributes.
+    """Collapse nodes sharing an ``id``, preferring AST records over mentions.
 
-    Mirrors what ``build_from_json``'s ``G.add_node`` does implicitly (idempotent;
-    a later node overwrites an earlier one's attributes). The ``--no-cluster``
-    write path dumps the raw node list without building a graph, so same-id nodes
-    — e.g. a Swift ``type=module`` anchor emitted once per importing file (#1327)
-    — would otherwise appear as duplicates. Insertion order follows each id's
-    first appearance; the retained dict is the last one seen.
+    Mirrors what ``build_from_json`` does for duplicate ids (see
+    ``_fold_duplicate_node_records``): an AST definition is never replaced by a
+    semantic mention that shares its id; between equal-tier records the
+    historical last-writer-wins attribute semantics are kept. The losing
+    record's provenance is preserved in the survivor's ``merged_sources``.
+    The ``--no-cluster`` write path dumps the raw node list without building a
+    graph, so same-id nodes — e.g. a Swift ``type=module`` anchor emitted once
+    per importing file (#1327) or an LLM mention of a code symbol (#AC02) —
+    would otherwise appear as duplicates or displace the definition.
+    Insertion order follows each id's first appearance.
     """
     by_id: dict = {}
     for n in nodes:
         nid = n.get("id")
         if nid is None:
             continue
-        by_id[nid] = n
+        current = by_id.get(nid)
+        if current is None:
+            by_id[nid] = n
+            continue
+        if current.get("_origin") == "ast" and n.get("_origin") != "ast":
+            _fold_node_duplicate(current, n)
+        else:
+            _fold_node_duplicate(n, current)
+            by_id[nid] = n
     return list(by_id.values())
 
 
@@ -1873,6 +1976,14 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             node["file_type"] = "concept"
         elif ft and ft not in {"code", "document", "paper", "image", "rationale", "concept"}:
             node["file_type"] = _FILE_TYPE_SYNONYMS.get(ft, "concept")
+
+    # Duplicate-ID records must be resolved before any pass that keys on ids:
+    # a semantic mention sharing an AST definition's id must never overwrite the
+    # definition's provenance (and the rekey pass below must not rename the AST
+    # node because a non-AST twin shares its id).
+    extraction = dict(
+        extraction, nodes=_fold_duplicate_node_records(extraction.get("nodes", []))
+    )
 
     # Canonicalize hyperedge member lists (#1561): producers sometimes key the
     # member list `members`/`node_ids` instead of `nodes`. Fold aliases onto
