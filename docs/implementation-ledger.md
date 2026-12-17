@@ -67,18 +67,18 @@ polluting the repository.
 | G02 | Deterministic node identity | GREEN | `test_semantic_identity_collisions.py`, `test_duplicate_id_ast_authority.py`, `test_dedup.py` | collision groups classify merge/reference/split; losers re-keyed from their own stem; endpoints remapped by provenance |
 | G03 | Source attribution + provenance | GREEN | `test_semantic_source_attribution.py`, `test_evidence_binding.py` | dispatch manifest repairs what it can prove; ambiguous cases fail loudly |
 | G04 | Graph information preservation | GREEN | `test_watch_parallel_links.py`, `test_edge_also_seen.py` | the clustered update write unions raw records with build-only edges; reciprocal arcs, repeated call sites and relations survive |
-| G05 | Structured semantic extraction | GREEN (first slice) | `test_json_mode_and_budgets.py` | JSON-object mode requested where declared; one rejection disables it for the process; compact output schema still TODO |
+| G05 | Structured semantic extraction | GREEN (first slice) | `test_json_mode_and_budgets.py`, `test_semantic_schema_completion.py` | JSON-object mode requested where declared, one rejection disables it; compact output schema completed deterministically at the extraction boundary |
 | G06 | Token budgeting | GREEN (first slice) | `test_json_mode_and_budgets.py` | `GRAPHIFY_MAX_INPUT_TOKENS`, `GRAPHIFY_CONTEXT_SAFETY_MARGIN` honoured, validated and recorded in the receipt; campaign budgets still TODO |
-| G07 | Adaptive chunking | INVESTIGATING | `test_chunking.py`, `test_5072_splittable_under_cap_retry.py` | existing section/slice planning and bounded bisection reviewed; density-aware planning still TODO |
+| G07 | Adaptive chunking | GREEN (first slice) | `test_adaptive_chunk_planning.py`, `test_chunking.py` | packing is output-density aware; predictive section pre-splitting still TODO |
 | G08 | Retry/failure handling | GREEN (first slice) | `test_hollow_fingerprint_retry.py`, `test_llm_backends.py` | identical hollow responses no longer retried; failure-specific remediation beyond this still TODO |
 | G09 | Incremental + cache correctness | GREEN | `test_incremental_cache_epoch.py` | unchanged files with no current-schema AST entry are re-queued |
 | G10 | Transactional publication | GREEN (first slice) | `test_partial_retention.py`, `test_incomplete_build_guard.py`, `test_build_merge_shrink_guard.py` | partial sources retain their previous contribution unless `--allow-partial`; identity-level `_lost_saved_semantic_nodes` guard already existed |
 | G11 | Retrieval quality | GREEN (first slice) | `test_retrieval_benchmark.py`, `test_entry_point_retrieval.py`, `test_query_source_first.py` | frozen benchmark + packaging entry points + rationale demotion + morphological source matching |
-| G12 | Community analysis | TODO | | self-graph god nodes are meaningful; generic-concept domination not reproduced |
+| G12 | Community analysis | GREEN (first slice) | `test_architecture_hubs.py` | role-separated hub views with external-stub qualification; LLM community naming unchanged |
 | G13 | Export/visualisation reliability | GREEN (first slice) | `test_svg_large_graph_bound.py`, `test_tree_html.py` | bounded SVG; absolute-scan-root tree invocation fixed; all formats validated on the self graph |
 | G14 | Telemetry + experiment receipts | GREEN | `test_receipt.py`, `test_extract_cost_ledger.py` | versioned `graphify.receipt/v1` per run + latest, plus enriched cost ledger |
 | G15 | CLI/MCP/integration compatibility | INVESTIGATING | full suite | wrapper inspected at `/home/shaun/scripts/graphify-repo.py` -> `agentic.graphify_repo`; tree invocation reproduced and fixed |
-| G16 | Security/privacy | TODO | | untrusted-source wrapping, path containment and size caps reviewed; dedicated adversarial regression still TODO |
+| G16 | Security/privacy | INVESTIGATING | `test_security.py`, `test_injection_sentinel_coverage.py`, `test_semantic_source_attribution.py` | traversal containment pinned for the new attribution path; more adversarial fixtures still TODO |
 
 ## Confirmed defects and fixes
 
@@ -194,6 +194,26 @@ items merge additively and the manifest leaves them unstamped. `_partial_files`
 is a run-only key and never reaches graph.json.
 Tests: `tests/test_partial_retention.py`.
 
+### F20 - Verbose schema was the only accepted shape (G05) - GREEN
+Compact model output missing optional fields is completed deterministically at
+the extraction boundary: `file_type` defaults to `concept`, a label falls back
+to the id, an unstated edge confidence becomes `INFERRED` (never `EXTRACTED`)
+and weight defaults to 1.0. The pure JSON parser is unchanged.
+Tests: `tests/test_semantic_schema_completion.py`.
+
+### F21 - Chunk planning ignored output density (G07) - GREEN
+Packing now estimates extraction output (headings, fences, inline code, list
+groups, callables) and closes a chunk early when the completion budget would be
+exceeded. The proxy only splits earlier and is memoized per file stat.
+Tests: `tests/test_adaptive_chunk_planning.py`.
+
+### F22 - One mixed hub ranking hid architectural roles (G12) - GREEN
+`analyze.architecture_hubs` computes code, dependency, runtime-call, documented
+concept, test and cross-module views independently, and qualifies external
+stubs instead of letting them masquerade as documented concepts. Exposed via
+`graphify god-nodes --categories [--json]`.
+Tests: `tests/test_architecture_hubs.py`.
+
 ## Regression corpus coverage
 
 Existing tests already cover most of the G01 matrix; the table points at
@@ -287,8 +307,8 @@ local inference server was available in this session).
   retry depth and concurrency are.
 - The receipt records what the CLI path exposes; inference durations and retry
   classifications stay null until backend telemetry is plumbed through.
-- Community analysis (G12) and dedicated adversarial security regressions (G16)
-  remain open.
+- Only the first G12/G16 slices are done: community naming is unchanged and
+  adversarial security fixtures beyond path containment are still open.
 - Live local-model qualification was not possible in this session (no
   llama-server / GPU admission); semantic changes are covered by fixtures and
   unit tests only.
