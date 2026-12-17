@@ -11,148 +11,210 @@ tested), `BLOCKED`, `DEFERRED`.
 - Upstream base: Graphify 0.9.130 (`8eb5e25e` "chore(release): 0.9.130"). No
   upstream remote is configured in this clone, so the exact upstream commit can
   only be identified by version/history, not by merge-base.
-- Python environment: `uv sync --frozen --extra all` (CPython 3.13 from uv),
-  Linux.
-- Baseline suite: `13296 passed, 121 skipped, 5 xfailed` (see
-  `.work/baseline/pytest.full.extras.log`; `.work/` is a local, gitignored
-  evidence directory).
-- Final suite after this work (2026-12-17): `13327 passed, 121 skipped,
-  5 xfailed, 0 failed` (`.work/logs/pytest.final3.log`). Without the optional extras (`matplotlib`,
-  `tree-sitter-pascal`, `tree-sitter-sql`) 20 tests fail only because their
-  dependencies are missing; they pass with `--extra all`.
+- Environment: `uv sync --frozen --extra all` (CPython 3.13 from uv), Linux.
+- Baseline suite (all extras): `13296 passed, 121 skipped, 5 xfailed`
+  (`.work/baseline/pytest.full.extras.log`). Without optional extras
+  (`matplotlib`, `tree-sitter-pascal`, `tree-sitter-sql`) 20 tests fail for
+  missing dependencies only; they pass with `--extra all`.
+- Latest full run after this tranche: `.work/logs/pytest.after-g05-g14.log`
+  (`13360 passed, 121 skipped, 5 xfailed`) plus the later G10 change verified by
+  its targeted suites.
+
+`.work/` is a local, gitignored evidence directory: logs, repro projects and
+patch-splitting helpers live there so evidence survives restarts without
+polluting the repository.
+
+## Verification summary
+
+| Run | Command | Result |
+|---|---|---|
+| Non-serial suite | `pytest -n auto -m "not serial"` | green, see logs above |
+| Serial suite | `pytest -m serial` | `293 passed, 3 skipped` (74 s, `.work/logs/pytest.serial.log`) |
+| Skips | `pytest -rsx` | 121 skips, all environmental/optional (below) |
+| Xfails | `pytest -rsx` | 5 documented known limitations (below) |
+
+### Skips (121)
+
+| Count | Reason |
+|---:|---|
+| 96 | C# extension matrix cases scored by the matrix test |
+| 4 | Windows Path/MAX_PATH/junction/read-only semantics |
+| 2 | Ollama live tests (need `GRAPHIFY_TEST_OLLAMA_MODEL`) |
+| 2 | Windows shell drive mappings |
+| 2 | FalkorDB integration (no server on localhost:6379) |
+| 2 | `spawn` start method / PowerShell availability |
+| 1 | graspologic not installed |
+| 1 | tree-sitter-sql version-specific guard |
+| 1 | stdlib `tomllib` present (tomli fallback test) |
+| 1 | progressive host bundles all shipped |
+| 1 | extractor does not model the fixture kind |
+| 1 | install references fallback no longer reachable |
+
+### Xfails (5, pre-existing upstream)
+
+- two-manifest corpora qualify manifests' ref ids (code imports a separate stub)
+- liquid extractor: incremental cache keeps an unchanged citing file's
+  AMBIGUOUS edge where a full rebuild clears it
+- VB.NET: field-typed receivers not tracked
+- VB.NET: nested types not extracted
+- VB.NET: `With`-block targets not tracked
 
 ## Work packages
 
-| ID | Requirement | Status | Evidence | Notes |
+| ID | Requirement | Status | Tests | Notes |
 |---|---|---|---|---|
-| G01 | Baseline assessment + regression corpus | GREEN (baseline) | `.work/baseline/` | Fork revision and upstream base recorded; each fix below ships with a regression test file |
-| G02 | Deterministic node identity | GREEN (first slice) | F2 | Duplicate-ID records now keep AST authority at assembly; cross-file semantic concept collisions still follow the existing isolated-drop policy |
-| G03 | Source attribution + provenance | GREEN (first slice) | F1 | Dispatch-manifest attribution repair; ambiguous cases still fail loudly |
-| G04 | Graph information preservation | INVESTIGATING | graph.json keeps parallel links (`multigraph: true`), reciprocal calls survive | In-memory analysis graph is a projection; producer-side dedup audited for nodes only |
-| G05 | Structured semantic extraction | TODO | | Existing parser distinguishes many failure shapes; constrained generation not yet evaluated |
-| G06 | Token budgeting | TODO | | `GRAPHIFY_*` env audit pending |
-| G07 | Adaptive chunking | TODO | | Existing slice/bisect logic reviewed, bounded |
-| G08 | Retry/failure handling | GREEN (first slice) | F3 | Identical hollow responses are no longer retried |
-| G09 | Incremental + cache correctness | INVESTIGATING | F5 | AST schema bumped for entry-point nodes; incremental `extract` on an unchanged tree does not re-extract after a schema bump (see limitations) |
-| G10 | Transactional publication | TODO | | Existing shrink guards + backups; coverage-based policy pending |
-| G11 | Retrieval quality | GREEN (first slice) | F5 | Packaging entry points now rank above same-named `main()` decoys and question-prefix prose |
-| G12 | Community analysis | TODO | | |
-| G13 | Export/visualisation reliability | TODO | | Tree build handles empty/malformed graphs; failure diagnostics to audit |
-| G14 | Telemetry + experiment receipts | TODO | | No run receipt contract yet |
-| G15 | CLI/MCP/integration compatibility | INVESTIGATING | | `graphify-repo.py` wrapper is not in this repository (external integration; recorded as limitation) |
-| G16 | Security/privacy | TODO | | Existing untrusted-source wrapping and path guards reviewed |
+| G01 | Baseline + regression corpus | GREEN | coverage matrix below | fork revision, upstream base and suite recorded |
+| G02 | Deterministic node identity | GREEN | `test_semantic_identity_collisions.py`, `test_duplicate_id_ast_authority.py`, `test_dedup.py` | collision groups classify merge/reference/split; losers re-keyed from their own stem; endpoints remapped by provenance |
+| G03 | Source attribution + provenance | GREEN | `test_semantic_source_attribution.py`, `test_evidence_binding.py` | dispatch manifest repairs what it can prove; ambiguous cases fail loudly |
+| G04 | Graph information preservation | GREEN | `test_watch_parallel_links.py`, `test_edge_also_seen.py` | the clustered update write unions raw records with build-only edges; reciprocal arcs, repeated call sites and relations survive |
+| G05 | Structured semantic extraction | GREEN (first slice) | `test_json_mode_and_budgets.py` | JSON-object mode requested where declared; one rejection disables it for the process; compact output schema still TODO |
+| G06 | Token budgeting | GREEN (first slice) | `test_json_mode_and_budgets.py` | `GRAPHIFY_MAX_INPUT_TOKENS`, `GRAPHIFY_CONTEXT_SAFETY_MARGIN` honoured, validated and recorded in the receipt; campaign budgets still TODO |
+| G07 | Adaptive chunking | INVESTIGATING | `test_chunking.py`, `test_5072_splittable_under_cap_retry.py` | existing section/slice planning and bounded bisection reviewed; density-aware planning still TODO |
+| G08 | Retry/failure handling | GREEN (first slice) | `test_hollow_fingerprint_retry.py`, `test_llm_backends.py` | identical hollow responses no longer retried; failure-specific remediation beyond this still TODO |
+| G09 | Incremental + cache correctness | GREEN | `test_incremental_cache_epoch.py` | unchanged files with no current-schema AST entry are re-queued |
+| G10 | Transactional publication | GREEN (first slice) | `test_partial_retention.py`, `test_incomplete_build_guard.py`, `test_build_merge_shrink_guard.py` | partial sources retain their previous contribution unless `--allow-partial`; identity-level `_lost_saved_semantic_nodes` guard already existed |
+| G11 | Retrieval quality | GREEN (first slice) | `test_retrieval_benchmark.py`, `test_entry_point_retrieval.py`, `test_query_source_first.py` | frozen benchmark + packaging entry points + rationale demotion + morphological source matching |
+| G12 | Community analysis | TODO | | self-graph god nodes are meaningful; generic-concept domination not reproduced |
+| G13 | Export/visualisation reliability | GREEN (first slice) | `test_svg_large_graph_bound.py`, `test_tree_html.py` | bounded SVG; absolute-scan-root tree invocation fixed; all formats validated on the self graph |
+| G14 | Telemetry + experiment receipts | GREEN | `test_receipt.py`, `test_extract_cost_ledger.py` | versioned `graphify.receipt/v1` per run + latest, plus enriched cost ledger |
+| G15 | CLI/MCP/integration compatibility | INVESTIGATING | full suite | wrapper inspected at `/home/shaun/scripts/graphify-repo.py` -> `agentic.graphify_repo`; tree invocation reproduced and fixed |
+| G16 | Security/privacy | TODO | | untrusted-source wrapping, path containment and size caps reviewed; dedicated adversarial regression still TODO |
 
 ## Confirmed defects and fixes
 
-### F1 — Out-of-scope semantic records were discarded (G03) — GREEN
+### F1 - Out-of-scope semantic records were discarded (G03) - GREEN
+Model-attributed `source_file` outside the dispatch set was dropped. Now
+`llm._attribute_semantic_sources` fills a missing source when unambiguous and
+re-attributes an undispatched-file claim to the observing document as a
+reference stub (`referenced_file`, `metadata.graphify_reference_stub`) when the
+chunk has exactly one dispatched file. Ambiguous cases are still dropped loudly.
+Tests: `tests/test_semantic_source_attribution.py`, `tests/test_evidence_binding.py`.
 
-Observed: a semantic node attributed to an existing corpus file that was not
-dispatched in its chunk was dropped (`extract_corpus_parallel`, "dropped N
-out-of-scope node(s)"). The specification requires a documentation reference to
-be preserved as a reference originating from the dispatched document.
+### F2 - Duplicate IDs overwrote AST provenance in `build_from_json` (G02) - GREEN
+`build._fold_duplicate_node_records` resolves duplicates before any id-keyed
+pass: AST wins regardless of order, equal tiers keep last-wins semantics, and
+the loser's provenance is kept in `merged_sources`. `dedupe_nodes` (raw write
+path) applies the same policy. Tests: `tests/test_duplicate_id_ast_authority.py`.
 
-Fix: `llm._attribute_semantic_sources` repairs attribution from the dispatch
-manifest before evidence binding:
-- missing `source_file` → filled when the dispatch is unambiguous (one file, or
-  an id stem matching exactly one dispatched file);
-- attribution to a real, undispatched corpus file → re-attributed to the
-  observing document when the chunk has exactly one dispatched file, keeping the
-  original path in `referenced_file` and `metadata.graphify_reference_stub`;
-- ambiguous cases are untouched and still dropped loudly by the #1895 filter.
+### F3 - Hollow retries repeated an identical request (G08) - GREEN
+`_mark_hollow` stamps a response fingerprint (content hash, else token/item
+shape); the retry loop stops when a retry returns the same one. A different
+hollow shape still gets the next bounded attempt.
+Tests: `tests/test_hollow_fingerprint_retry.py`.
 
-Tests: `tests/test_semantic_source_attribution.py` (6), updated contracts in
-`tests/test_evidence_binding.py`.
+### F4/F5 - Packaging entry points are authoritative retrieval evidence (G11) - GREEN
+`[project.scripts]`, `gui-scripts`, entry-point groups and Poetry scripts are
+deterministic `entry_point` nodes linked from the package (AST schema 67 -> 68);
+query scoring resolves their targets against the graph and ranks them between
+the exact-label and question-prefix tiers.
+Tests: `tests/test_entry_point_retrieval.py`.
 
-### F2 — Duplicate IDs overwrote AST provenance in `build_from_json` (G02) — GREEN
+### F6/F7 - Rationale prose no longer out-seeds source for non-why queries (G11) - GREEN
+`file_type: "rationale"` nodes are demoted (0.1) unless the raw question asks for
+a reason; "why" is a query stopword, so intent is read before filtering.
+Tests: `tests/test_query_source_first.py`.
 
-Observed: an AST node and a semantic node sharing an id left the semantic
-record's `source_file`/`_origin`/`label` on the survivor when passed directly to
-`build_from_json` (the `build()` path runs dedup first, direct callers do not).
-The semantic rekey pass could also rename the AST node because a non-AST twin
-shared its id.
+### F8 - SVG export hung on a large graph (G13) - GREEN
+`spring_layout` on the 26,540-node self graph ran 14+ minutes with no output.
+Above `_MAX_SVG_NODES` (1500) the export draws the highest-degree subgraph and
+reports the omitted count; the same graph now exports in ~13 s. The interactive
+HTML export stays the unbounded view. Tests: `tests/test_svg_large_graph_bound.py`.
 
-Fix: `build._fold_duplicate_node_records` resolves duplicate-ID records before
-any id-keyed pass. AST records always win, whatever the arrival order; the
-loser's provenance is preserved in `merged_sources`; equal-tier duplicates keep
-the historical last-wins attributes. Survivors keep object identity where the
-old behaviour relied on in-place rekeying (the `build_merge` shrink guard).
+### F9 - Raw write path could let a mention displace a definition (G02) - GREEN
+`dedupe_nodes` was plain last-wins; it now shares the AST-authority policy.
+Tests: `tests/test_duplicate_id_ast_authority.py`.
 
-Tests: `tests/test_duplicate_id_ast_authority.py` (6).
+### F10 - Semantic-to-semantic collisions were dropped (G02) - GREEN
+`dedup._collision_disposition` classifies every loser as `merge` (one entity),
+`reference` (mention of the survivor: provenance only, never foreign
+attributes) or `split` (different entity: deterministic re-key from source
+stem + category + label, salted by source anchor and ordinal, never arrival
+order). Edge and hyperedge endpoints are rewired using their own `source_file`.
+Tests: `tests/test_semantic_identity_collisions.py`, updated `test_dedup.py`,
+`test_swift_import_resolution.py`, `test_issue_3472_source_file_collision.py`.
 
-### F3 — Hollow retries repeated an identical request (G08) — GREEN
+### F11 - Clustered update write replaced canonical relationship records (G04) - GREEN
+`watch` now writes `_links_with_build_only_edges(G, raw_links)` to `to_json`:
+raw records verbatim plus edges only the build added. Reciprocal calls,
+repeated call sites and distinct relations survive; `multigraph` agrees.
+Tests: `tests/test_watch_parallel_links.py`.
 
-Observed: `_extract_with_adaptive_retry` retried a hollow response with backoff
-without comparing responses, so a deterministic hollow failure was billed for
-every configured attempt (identical output-token counts in the field run).
+### F12 - Extractor/schema changes were ignored on incremental `extract` (G09) - GREEN
+Unchanged code files with no AST cache entry for the current extractor
+epoch are re-queued; watch/update already had a build-state gate (#4740).
+Tests: `tests/test_incremental_cache_epoch.py`.
 
-Fix: `_mark_hollow` stamps `_hollow_fingerprint` (sha256 of non-empty content,
-else input/output token counts + item counts). The retry loop stops as soon as a
-retry returns the same fingerprint; a *different* hollow shape still gets the
-next bounded attempt.
+### F13 - Morphological source matching + frozen benchmark (G11) - GREEN
+`_source_match` accepts conservative prefix variants (`configured` ~
+`config.py`); `_candidate_needles` widens the trigram prefilter so those nodes
+are not filtered out before scoring. Source hits still never count toward term
+coverage. The benchmark covers definitions, callers, callees, tests,
+configuration, architecture, impact and entry points with recall@10 and MRR
+gates. Tests: `tests/test_retrieval_benchmark.py`.
 
-Tests: `tests/test_hollow_fingerprint_retry.py` (4).
+### F14 - Tree artifact failed through the real wrapper invocation (G13/G15) - GREEN
+`graphify-repo.py` (via `agentic.graphify_repo`) invokes
+`graphify tree --graph <graph> --root <absolute repo> --label <tag>`, while
+`source_file` values are stored repo-relative, so `build_tree` matched 0 files
+and the artifact failed (reproduced exactly). The tree CLI now treats an
+absolute `--root` equal to the graph's recorded scan root as redundant; any
+other absolute root still fails loudly.
+Tests: `tests/test_tree_html.py` (new absolute-scan-root case).
 
-### F4/F5 — Packaging entry points are authoritative retrieval evidence (G11/AC17) — GREEN
+### F15 - Cost ledger entries were not reproducible (G14) - GREEN
+Versioned entries carry backend, model, mode, graph shape, partial flag and
+cache counters. Tests: `tests/test_extract_cost_ledger.py`.
 
-Observed (reproduced in `.work/repro/entrypoint`): for "what is the application
-entry point", `[project.scripts] demo = "pkg.cli:main"` was ignored; the query
-seeded on rationale prose and listed the test-helper `main()` next to the real
-one.
+### F16 - No versioned experiment receipt (G14) - GREEN
+`graphify.receipt` defines `graphify.receipt/v1` (run id, Graphify version and
+Git revision, repository revision and corpus fingerprint, extraction config,
+effective token budgets, inventory, cache counters, chunks/slices, inference
+tokens, timing, graph deltas and integrity counters, coverage, publication
+outcome, artifact map, limitations). `graphify extract` writes
+`graphify-out/receipts/<run_id>.json` and `latest.json` on every run including
+the no-change path. Unavailable values are explicit nulls with a reason.
+Tests: `tests/test_receipt.py`, `tests/test_extract_cost_ledger.py`.
 
-Fix:
-- `manifest_ingest` parses `[project.scripts]`, `[project.gui-scripts]`,
-  `[project.entry-points.*]` and `[tool.poetry.scripts]` into deterministic
-  `type: "entry_point"` nodes with `metadata.entry_point_target`, linked from the
-  package by `declares_entry_point`. AST cache schema 67 → 68.
-- `serve._entry_point_priority` detects entry-point intent, resolves each target
-  against the loaded graph by module-path suffix + callable name (fail closed),
-  and `_score_query` adds the bonus between the exact-label and question-prefix
-  tiers, scaled by the same IDF weight so ordering is corpus-independent.
+### F17 - JSON-constrained generation was not requested anywhere (G05) - GREEN
+JSON object mode is requested when the backend declares it; a rejected request
+is retried once without it and disabled for the process. Ollama's native
+`/api/chat` uses `format: "json"` with the same fallback. Tests:
+`tests/test_json_mode_and_budgets.py`.
 
-Tests: `tests/test_entry_point_retrieval.py` (7).
+### F18 - Budget knobs were not applied (G06) - GREEN
+`GRAPHIFY_MAX_INPUT_TOKENS` clamps chunk packing; `GRAPHIFY_CONTEXT_SAFETY_MARGIN`
+replaces the fixed 2000-token num_ctx slack. Both validate input, warn on bad
+values and are recorded in the receipt. Tests: `tests/test_json_mode_and_budgets.py`.
 
-### F6/F7 — Rationale prose no longer out-seeds source for non-why queries (G11) — GREEN
+### F19 - Incomplete extraction replaced prior valid data (G10) - GREEN
+Semantic sources listed in `_partial_files` are excluded from the replacement
+set (`retain_partial_sources`, default on; the CLI passes False for
+`--allow-partial`), so their previous contribution survives while new partial
+items merge additively and the manifest leaves them unstamped. `_partial_files`
+is a run-only key and never reaches graph.json.
+Tests: `tests/test_partial_retention.py`.
 
-Observed on a 26,540-node graph of this repository: "where is the semantic cache
-implemented" seeded on a rationale node from a test file ahead of
-`graphify/cache.py`, and "what is the application entry point" mixed declared
-entry points with generic `entry`/`Point` substring collisions.
+## Regression corpus coverage
 
-Fix:
-- `serve._query_path_weight` demotes `file_type: "rationale"` nodes by
-  `_QUERY_RATIONALE_DEMOTE_WEIGHT` (0.1) unless the RAW question asks for a
-  reason ("why" is a query stopword, so intent is read from the question, not
-  the filtered terms). Rationale is the least authoritative seed class, checked
-  before the test/doc demotions.
-- Entry-point priority (F4/F5) lifts `[project.scripts]` declarations and their
-  resolved targets above same-named decoys and question-prefix prose.
+Existing tests already cover most of the G01 matrix; the table points at
+representative coverage rather than duplicating it.
 
-Tests: `tests/test_query_source_first.py` (2 new), `tests/test_entry_point_retrieval.py`.
-
-### F8 — SVG export hung on a large graph (G13) — GREEN
-
-Observed: `graphify export svg` on the 26,540-node self graph ran 14+ minutes in
-`spring_layout` without output and was killed; graphml and neo4j exports of the
-same graph succeeded, and the tree export produced a 947 KB HTML file.
-
-Fix: `export.to_svg` bounds the drawn graph above `_MAX_SVG_NODES` (1500) to the
-highest-degree subgraph (deterministic tie-break), still draws the edges among
-those nodes and reports the omitted count on stderr. The interactive HTML
-export remains the unbounded view. The same graph now exports in ~13 s.
-
-Tests: `tests/test_svg_large_graph_bound.py` (2).
-
-### F9 — Raw write path could still let a mention displace a definition (G02) — GREEN
-
-Observed: `dedupe_nodes`, used by the `--no-cluster` dump and the watch raw path
-before `build_from_json`, was plain last-wins, so the AC02 protection did not
-hold on those paths.
-
-Fix: `dedupe_nodes` now applies the same tier-aware policy (AST wins; equal
-tiers keep last-wins) and preserves the loser's provenance in
-`merged_sources`.
-
-Tests: `tests/test_duplicate_id_ast_authority.py` (2 new).
+| Fixture class | Representative coverage |
+|---|---|
+| Same-named functions in different files | `test_build.py` ghost-merge tests, `test_incremental_id_collision.py` |
+| Same-named classes in different packages | `test_java_nested_type_identity.py`, `test_python_nested_class_identity.py`, `test_csharp_underscore_collisions.py` |
+| Multiple call sites between the same functions | `test_edge_also_seen.py`, `test_watch_parallel_links.py` |
+| Reciprocal relationships | `test_build.py::test_build_from_json_preserves_first_direction_on_bidirectional_pair`, `test_watch_parallel_links.py` |
+| Overloaded functions/methods | `test_4874_jvm_resolution.py` |
+| Documentation references to existing/nonexistent code | `test_markdown_code_spans.py`, `test_semantic_source_attribution.py` |
+| Repeated conceptual entities across documents | `test_semantic_identity_collisions.py`, `test_dedup.py` |
+| Renamed/modified/deleted files | `test_incremental_id_collision.py`, `test_update_partial_manifest.py` |
+| Truncated semantic responses | `test_chunking.py`, `test_5072_splittable_under_cap_retry.py`, `test_partial_cache.py` |
+| Hollow responses | `test_llm_backends.py` (#2880), `test_hollow_fingerprint_retry.py` |
+| Invalid JSON | `test_llm_parser.py`, `test_llm_parser_reasoning.py` |
+| Incorrect source attribution | `test_chunking.py` out-of-scope cases, `test_semantic_source_attribution.py` |
+| Interrupted extraction | `test_partial_cache.py`, `test_incomplete_build_guard.py`, `test_partial_retention.py` |
+| Duplicate/conflicting model IDs | `test_semantic_identity_collisions.py`, `test_duplicate_id_ast_authority.py` |
 
 ## Export validation (G13)
 
@@ -169,50 +231,68 @@ On the 26,540-node self graph (all extras installed):
 | `export svg` | Was unbounded/hung; fixed in F8 (~13 s bounded) |
 | `export wiki` | Refused without clustering (correct: no community data); OK after `cluster-only` (1,128 articles) |
 
-The reported "tree artifact failed" could not be reproduced: `graphify tree`
-succeeded on both the unclustered and clustered self graph and on malformed
-inputs covered by `test_tree_html_malformed.py`. The wrapper that reported it
-lives outside this repository.
+## Acceptance scenario traceability
 
-One diagnosability gap was found and fixed: the `tree` CLI converted only
-`ValueError` into a clean `error:` line, so an unwritable output path (or any
-other I/O failure) surfaced as a traceback. It now reports `OSError` the same
-way and exits 1 (`tests/test_tree_html.py::test_tree_cli_unwritable_output_exits_1_with_diagnostics`).
+| ID | Scenario | Coverage |
+|---|---|---|
+| AC01 | Same-name definitions retain distinct identities | `test_incremental_id_collision.py`, `test_duplicate_id_ast_authority.py` |
+| AC02 | Documentation cannot overwrite code definitions | `test_duplicate_id_ast_authority.py`, `test_semantic_identity_collisions.py` |
+| AC03 | Multiple call sites + reciprocal edges preserved | `test_watch_parallel_links.py`, `test_edge_also_seen.py` |
+| AC04 | Deterministic, verifiable source attribution | `test_semantic_source_attribution.py`, `test_evidence_binding.py` |
+| AC05 | Cross-file references resolve without corrupting provenance | `test_semantic_source_attribution.py` |
+| AC06 | Invalid model output cannot corrupt the promoted graph | `test_llm_parser*.py`, `test_incomplete_build_guard.py`, `test_partial_retention.py` |
+| AC07 | Truncation preserves successful slices | `test_chunking.py`, `test_5072_splittable_under_cap_retry.py` |
+| AC08 | Repeated hollow responses bounded | `test_hollow_fingerprint_retry.py` |
+| AC09 | Unchanged files need no unnecessary inference | `test_incremental.py`, `test_skill_semantic_all_cached.py` |
+| AC10 | Incremental updates preserve unrelated information | `test_incremental.py`, `test_partial_retention.py` |
+| AC11 | Deep/code-only transitions preserve corpus data | `test_code_only_scope_4923.py` |
+| AC12 | Deleted/renamed sources handled | `test_incremental.py`, `test_update_partial_manifest.py` |
+| AC13 | Interrupted extraction recovers without invalid publication | `test_partial_cache.py`, `test_incomplete_build_guard.py` |
+| AC14 | Partial extraction explicitly represented | `test_partial_extraction_warning.py`, receipt `coverage`/`publication` |
+| AC15 | Existing graphs migrate or are safely retained | `test_semantic_id_remap_root.py`, `test_build_merge_shrink_guard.py` |
+| AC16 | Structural queries return source-verified results | `test_retrieval_benchmark.py` |
+| AC17 | Entry-point retrieval prioritises authoritative evidence | `test_entry_point_retrieval.py`, `test_retrieval_benchmark.py` |
+| AC18 | Retrieval improves against a frozen benchmark | `test_retrieval_benchmark.py` |
+| AC19 | Tree/report export failures are diagnosable | `test_tree_html.py`, `test_tree_html_malformed.py` |
+| AC20 | CLI/MCP/wrapper integrations remain functional | full suite; wrapper inspection above |
+| AC21 | No silent local -> cloud fallback | `test_backend_opt_in.py`, `test_backend_env_isolation.py` |
+| AC22 | Receipts carry reproducibility evidence | `test_receipt.py`, `test_extract_cost_ledger.py` |
+| AC23 | Resource/retry budgets enforced | `test_json_mode_and_budgets.py`, `test_hollow_fingerprint_retry.py` |
+| AC24 | GPU admission/cancellation respects external policy | DORM contract is external; CPU-only work here, no GPU admission implemented or bypassed |
 
-## Regression corpus coverage
+Acceptance levels: deterministic fixture tests everywhere above; simulated
+integration through the CLI subprocess tests; live qualification not run (no
+local inference server was available in this session).
 
-Existing tests already cover most of the G01 matrix; the table points at
-representative coverage rather than duplicating it.
+## External integration notes
 
-| Fixture class | Representative coverage |
-|---|---|
-| Same-named functions in different files | `test_build.py` ghost-merge tests, `test_incremental_id_collision.py` |
-| Same-named classes in different packages | `test_java_nested_type_identity.py`, `test_python_nested_class_identity.py`, `test_csharp_underscore_collisions.py` |
-| Multiple call sites between the same functions | `test_edge_also_seen.py`, `test_build.py::test_dedupe_edges_retains_unique_locations_and_existing_also_seen` |
-| Reciprocal relationships | `test_build.py::test_build_from_json_preserves_first_direction_on_bidirectional_pair` |
-| Overloaded functions/methods | `test_4874_jvm_resolution.py` (JVM overloads) |
-| Documentation references to existing/nonexistent code | `test_markdown_code_spans.py`, `test_semantic_source_attribution.py` |
-| Repeated conceptual entities across documents | `test_dedup.py` cross-file collision cases |
-| Renamed/modified/deleted files | `test_incremental_id_collision.py`, `test_update_partial_manifest.py`, watch/update tests |
-| Truncated semantic responses | `test_chunking.py`, `test_5072_splittable_under_cap_retry.py`, `test_partial_cache.py` |
-| Hollow responses | `test_llm_backends.py` (#2880), `test_hollow_fingerprint_retry.py` |
-| Invalid JSON | `test_llm_parser.py`, `test_llm_parser_reasoning.py` |
-| Incorrect source attribution | `test_chunking.py` out-of-scope cases, `test_semantic_source_attribution.py` |
-| Interrupted extraction | `test_partial_cache.py`, `test_incomplete_build_guard.py` |
-| Duplicate/conflicting model IDs | `test_duplicate_id_ast_authority.py`, `test_dedup.py` |
+- `graphify-repo.py` exists as a compatibility shim at
+  `/home/shaun/scripts/graphify-repo.py` (and a standalone copy in
+  `~/.local/bin/graphify-repo`). The shim imports `agentic.graphify_repo` from
+  the `AGENTIC_CLI_ROOT` checkout (`~/dev/agentic-cli` by default).
+- Its `_build_artifacts` runs html, callflow-html, **tree**, svg, graphml, wiki,
+  obsidian, multigraph diagnostics, god-nodes and benchmark. The tree invocation
+  was the reproduced failure (F14); svg is now bounded (F8); wiki legitimately
+  requires clustering.
+- DORM (`dorm.admission/v1`) and PR-Agent Orchestrator own resource admission
+  and experiment scheduling. Graphify exposes budgets and the receipt contract
+  and does not implement either.
 
 ## Remaining limitations
 
-- `graphify-repo.py` (the repository extraction wrapper) lives outside this
-  repository; its snapshot/sanitisation behaviour could not be inspected here.
-- After an AST cache schema bump, `graphify extract` on an existing graph does
-  not re-extract unchanged files (the manifest-gated incremental path skips
-  them); the `watch`/`update` path has a build-state epoch gate, `extract` does
-  not. A forced/full extract picks up new extractor output. Recorded as G09
-  follow-up rather than changed here.
-- Semantic cross-file concept collisions that neither file "defines" are still
-  resolved by keeping one node and warning (existing #1504 policy); the loser's
-  provenance is not yet folded into the survivor at the dedup layer.
-- No live local-model qualification was run in this session (no llama-server
-  available); semantic extraction changes are covered by recorded-response
-  fixtures and unit tests.
+- Dense-document chunk planning (G07) and failure-specific retry remediation
+  beyond hollow fingerprints (G08) are not yet implemented.
+- Campaign/per-file token budgets, retry-token ceilings and max request
+  duration (G06) are not yet exposed; only max input, max output, safety margin,
+  retry depth and concurrency are.
+- The receipt records what the CLI path exposes; inference durations and retry
+  classifications stay null until backend telemetry is plumbed through.
+- Community analysis (G12) and dedicated adversarial security regressions (G16)
+  remain open.
+- Live local-model qualification was not possible in this session (no
+  llama-server / GPU admission); semantic changes are covered by fixtures and
+  unit tests only.
+- `graphify extract` after an extractor bump only self-heals because unchanged
+  files are re-queued from AST cache misses (F12); a source with a *valid* old
+  cache entry under the current schema is still skipped by design (incremental
+  contract).
