@@ -12,6 +12,7 @@ import networkx as nx
 
 from graphify.serve import (
     _QUERY_DEMOTE_WEIGHT,
+    _QUERY_RATIONALE_DEMOTE_WEIGHT,
     _query_graph_text,
     _query_path_weight,
     _query_terms,
@@ -191,3 +192,28 @@ def test_seed_block_is_ordered_file_first():
     G.add_node("s2", label="strong()", source_file="pkg/b.py", source_location="L1")
     text = _subgraph_to_text(G, {"s1", "s2"}, [], 2000, seeds=["s1", "s2"], scores={"s1": 1.0, "s2": 9.0})
     assert _nodes_in_order(text) == ["pkg/b.py", "pkg/a.py"]
+
+
+def test_rationale_nodes_are_weighted_down_unless_the_question_asks_why():
+    rationale = {"source_file": "pkg/cache.py", "file_type": "rationale"}
+    weight = _query_path_weight(_query_terms("where is the semantic cache implemented"))
+    assert weight(rationale) == _QUERY_RATIONALE_DEMOTE_WEIGHT
+    # "why" is filtered as a stopword, so the raw-question intent is passed in.
+    why_weight = _query_path_weight(_query_terms("why is the cache pinned"), rationale_intent=True)
+    assert why_weight(rationale) == 1.0
+
+
+def test_rationale_demotion_breaks_a_label_tie_toward_the_implementation():
+    G = nx.Graph()
+    G.add_node(
+        "prose", label="semantic cache",
+        source_file="tests/test_x.py", file_type="rationale",
+    )
+    G.add_node("impl", label="semantic cache", source_file="pkg/cache.py")
+    terms = _query_terms("semantic cache")
+    weighted = _score_query(
+        G, terms, collect_per_term_seeds=False,
+        path_weight=_query_path_weight(terms),
+    )
+    order = [nid for _, nid in weighted.ranked]
+    assert order == ["impl", "prose"]

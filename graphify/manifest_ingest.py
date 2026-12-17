@@ -113,6 +113,45 @@ def extract_package_manifest(path: Path) -> dict[str, Any]:
     nodes: list[dict] = [node]
     edges: list[dict] = []
 
+    # Declared executable entry points ([project.scripts], gui-scripts,
+    # entry-point groups, Poetry scripts). They are authoritative packaging
+    # evidence - stronger than guessing from a file named main.py - so they get
+    # their own node, linked from the package. The target stays as metadata:
+    # resolving `pkg.cli:main` to a graph node needs the whole corpus, so the
+    # query layer resolves it against the loaded graph (G11/AC17).
+    for entry in info.get("entry_points") or []:
+        if not isinstance(entry, (tuple, list)) or len(entry) != 3:
+            continue
+        group, script_name, target = (str(part) for part in entry)
+        if not script_name or not target:
+            continue
+        ep_nid = make_id("entrypoint", name, group, script_name)
+        location = _line_of(text, script_name)
+        nodes.append({
+            "id": ep_nid,
+            "label": f"{script_name} entry point",
+            "file_type": "code",
+            "type": "entry_point",
+            "source_file": str_path,
+            "source_location": location,
+            "metadata": {
+                "entry_point_target": target,
+                "entry_point_group": group,
+                "package": name,
+            },
+        })
+        edges.append({
+            "source": pkg_nid,
+            "target": ep_nid,
+            "relation": "declares_entry_point",
+            "context": "entry_point",
+            "confidence": "EXTRACTED",
+            "confidence_score": 1.0,
+            "source_file": str_path,
+            "source_location": location,
+            "weight": 1.0,
+        })
+
     seen: set[str] = set()
     for dep in info.get("deps", []):
         if not dep:
@@ -211,6 +250,37 @@ def _pep508_name(spec: str) -> str:
     return re.split(r'[\s<>=!~;\[\(]', spec.strip(), maxsplit=1)[0]
 
 
+def _line_of(text: str, needle: str) -> str:
+    """First line carrying ``needle`` as a key, as ``L<n>``; ``L1`` when absent.
+
+    Best-effort source attribution for synthetic manifest nodes: a declared
+    script's line is where its name is assigned, and a wrong guess is worse
+    than the file-level default. Matches ``name =`` / ``name:`` forms.
+    """
+    if needle:
+        pattern = re.compile(rf"^\s*[\"']?{re.escape(needle)}[\"']?\s*[=:]")
+        matches = [
+            number for number, line in enumerate(text.splitlines(), 1)
+            if pattern.search(line)
+        ]
+        # Only an unambiguous match: a duplicated key (e.g. the same script name
+        # in two tables) would otherwise point at the first, possibly unrelated one.
+        if len(matches) == 1:
+            return f"L{matches[0]}"
+    return "L1"
+
+
+def _entry_points_of(scripts: Any, group: str) -> list[tuple[str, str, str]]:
+    """``(group, name, target)`` triples from one scripts/entry-points table."""
+    if not isinstance(scripts, dict):
+        return []
+    return [
+        (group, str(name), str(target))
+        for name, target in scripts.items()
+        if isinstance(target, str) and target.strip()
+    ]
+
+
 def _parse_pyproject(text: str) -> dict | None:
     _toml = _load_toml_module()
     data = _toml.loads(text)
@@ -224,7 +294,23 @@ def _parse_pyproject(text: str) -> dict | None:
         for dep in (poetry.get("dependencies") or {}):
             if str(dep).lower() != "python":
                 deps.append(str(dep))
-    return {"name": name, "version": proj.get("version") or (poetry.get("version") if isinstance(poetry, dict) else None), "deps": deps}
+    entry_points: list[tuple[str, str, str]] = []
+    entry_points += _entry_points_of(proj.get("scripts"), "console_scripts")
+    entry_points += _entry_points_of(proj.get("gui-scripts"), "gui_scripts")
+    groups = proj.get("entry-points")
+    if isinstance(groups, dict):
+        for group, table in groups.items():
+            entry_points += _entry_points_of(table, str(group))
+    if isinstance(poetry, dict):
+        entry_points += _entry_points_of(poetry.get("scripts"), "console_scripts")
+    # Stable order and no duplicate declarations across tables.
+    entry_points = list(dict.fromkeys(entry_points))
+    return {
+        "name": name,
+        "version": proj.get("version") or (poetry.get("version") if isinstance(poetry, dict) else None),
+        "deps": deps,
+        "entry_points": entry_points,
+    }
 
 
 def _parse_cargo(text: str) -> dict | None:

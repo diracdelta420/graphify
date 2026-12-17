@@ -882,17 +882,37 @@ class _QueryScores(NamedTuple):
 _QUERY_DEMOTE_WEIGHT = 0.3
 _QUERY_TEST_WORDS = frozenset({"test", "tests", "testing", "testcase", "unittest"})
 _QUERY_DOC_WORDS = frozenset({"doc", "docs", "documentation", "readme"})
+# Rationale nodes are prose annotations about code, so they are demoted unless
+# the question actually asks for a reason. Prose about code is one step further
+# from the subject than a test or a doc, so the demotion is stronger.
+_QUERY_RATIONALE_DEMOTE_WEIGHT = 0.1
+_QUERY_WHY_WORDS = frozenset({
+    "why", "reason", "reasons", "rationale", "because", "decision", "decisions",
+    "tradeoff", "tradeoffs", "justify", "justification",
+})
 _QUERY_DOC_SUFFIXES = (".md", ".rst", ".txt", ".yml", ".yaml", ".toml", ".cfg", ".ini", ".json")
 _QUERY_DOC_DIRS = frozenset({"doc", "docs", "example", "examples"})
 
 
-def _query_path_weight(terms: list[str], demote_docs: bool = True):
-    """Score multiplier per node for `query`: tests, docs, images, config files
-    and nodes without a source file count `_QUERY_DEMOTE_WEIGHT`, unless the
-    question itself asks about tests (or docs); everything else counts 1.0."""
+def _query_path_weight(
+    terms: list[str],
+    demote_docs: bool = True,
+    rationale_intent: bool | None = None,
+):
+    """Score multiplier per node for `query`: tests, docs, images, config files,
+    rationale prose and nodes without a source file count
+    `_QUERY_DEMOTE_WEIGHT`, unless the question itself asks about tests, docs or
+    reasons; everything else counts 1.0.
+
+    ``rationale_intent`` lets the caller pass the why-intent read from the RAW
+    question: "why" is a query stopword, so it never reaches ``terms``.
+    """
     words = {tok for t in terms for tok in _search_tokens(t)}
     keep_tests = bool(words & _QUERY_TEST_WORDS)
     keep_docs = (not demote_docs) or bool(words & _QUERY_DOC_WORDS)
+    keep_rationale = (
+        bool(words & _QUERY_WHY_WORDS) if rationale_intent is None else rationale_intent
+    )
     # Test/doc classification depends only on (path, file_type), and a corpus has
     # far fewer files than nodes (`_is_test_path` builds a Path object each call).
     # Memoize per file, not per node, inside this query's closure.
@@ -916,6 +936,10 @@ def _query_path_weight(terms: list[str], demote_docs: bool = True):
             cls = (test_like, doc_like)
             class_cache[(path, str(file_type or ""))] = cls
         test_like, doc_like = cls
+        # Rationale first: it is the least authoritative seed class, whether or
+        # not it also lives under a test path.
+        if not keep_rationale and file_type == "rationale":
+            return _QUERY_RATIONALE_DEMOTE_WEIGHT
         if not keep_tests and test_like:
             return _QUERY_DEMOTE_WEIGHT
         if not keep_docs and doc_like:
@@ -923,6 +947,84 @@ def _query_path_weight(terms: list[str], demote_docs: bool = True):
         return 1.0
 
     return weight
+
+
+# Entry-point intent: the question asks where execution begins. Only then do
+# declared entry points get the authoritative-evidence bonus; on an unrelated
+# question ("how does auth work") they must not outrank the subject.
+_ENTRY_INTENT_TERMS = frozenset({
+    "entry", "entrypoint", "entrypoints", "start", "starts", "starting",
+    "launch", "launches", "boot", "bootstrap", "invoke", "invoked", "invocation",
+    "cli", "command", "executable",
+    "einstiegspunkt", "entrada", "entree", "inicio",
+    "入口", "启动", "开始",
+})
+# Below the exact-label tier (_EXACT_MATCH_BONUS * 10 = 10_000) and above the
+# full-query prefix tier (1000) that prose repeating the question can reach:
+# a declared entry point must beat a rationale sentence starting with the
+# question's words, but a node the query names exactly still wins. Multiplied
+# by the same joined_w as those tiers so the ordering is IDF-independent.
+_ENTRY_BONUS = 2000.0
+
+
+def _entry_point_priority(G: nx.Graph, terms: list[str]) -> dict[str, float]:
+    """Per-node bonus for declared entry points and their target callables.
+
+    Packaging metadata is authoritative evidence: ``[project.scripts]`` et al.
+    are emitted as ``type == "entry_point"`` nodes carrying
+    ``metadata.entry_point_target`` (``pkg.cli:main``). The target callable is
+    resolved against the loaded graph by module path suffix + callable name,
+    the same identity the extractor mints, so no filesystem access is needed.
+    Fail closed: an unresolvable target just gets no bonus.
+
+    Cost is one pass over the graph plus one entry-point pass: target modules
+    are indexed first, then each node's path suffixes are looked up, so a repo
+    with many declared scripts does not multiply the scan.
+    """
+    words = {tok for t in terms for tok in _search_tokens(t)}
+    if not (words & _ENTRY_INTENT_TERMS):
+        return {}
+    from graphify.ids import make_id
+
+    priority: dict[str, float] = {}
+    targets: dict[str, set[str]] = {}
+    for nid, data in G.nodes(data=True):
+        if data.get("type") != "entry_point":
+            continue
+        priority[nid] = priority.get(nid, 0.0) + _ENTRY_BONUS
+        metadata = data.get("metadata")
+        target = metadata.get("entry_point_target") if isinstance(metadata, dict) else None
+        if not isinstance(target, str) or ":" not in target:
+            continue
+        module, _, callable_name = target.partition(":")
+        module_path = module.strip().replace(".", "/")
+        callable_norm = make_id(callable_name)
+        if module_path and callable_norm:
+            targets.setdefault(module_path, set()).add(callable_norm)
+    if not targets:
+        return priority
+    for other, attrs in G.nodes(data=True):
+        source_file = str(attrs.get("source_file") or "").replace("\\", "/")
+        if not source_file.endswith(".py"):
+            continue
+        segments = source_file.split("/")
+        callables: set[str] | None = None
+        for i in range(len(segments)):
+            suffix = "/".join(segments[i:])
+            module = suffix[:-3]  # drop ".py"
+            if module.endswith("/__init__"):
+                module = module[: -len("/__init__")]
+            callables = targets.get(module)
+            if callables:
+                break
+        if not callables:
+            continue
+        label_norm = make_id(str(attrs.get("label") or "").split("(", 1)[0])
+        if label_norm in callables or any(
+            str(other).endswith(f"_{name}") for name in callables
+        ):
+            priority[other] = priority.get(other, 0.0) + _ENTRY_BONUS
+    return priority
 
 
 def _score_nodes(G: nx.Graph, terms: list[str]) -> list[tuple[float, str]]:
@@ -942,6 +1044,7 @@ def _score_query(
     *,
     collect_per_term_seeds: bool,
     path_weight=None,
+    priority_ids: "dict[str, float] | None" = None,
 ) -> _QueryScores:
     """Single-pass combined scorer that optionally also records the best seed
     for each normalized query token.
@@ -1145,6 +1248,13 @@ def _score_query(
         if tiered:
             score += tiered * (matched / n_terms) ** 2
         score *= weight
+        # Authoritative-evidence bonus (entry points from packaging metadata):
+        # added after the path weight so a config-file suffix cannot demote it.
+        # Scaled by joined_w like the full-query tiers, so the ordering
+        # exact label > declared entry point > question-prefix prose holds
+        # whatever the corpus's IDF values are.
+        if priority_ids:
+            score += priority_ids.get(nid, 0.0) * joined_w
         if score > 0:
             scored.append((score, nid))
     # Sort by score desc; break ties toward the shorter label so a concise exact
@@ -2075,7 +2185,14 @@ def _query_graph_text(
         G,
         terms,
         collect_per_term_seeds=True,
-        path_weight=_query_path_weight(terms, demote_docs=demote_docs),
+        path_weight=_query_path_weight(
+            terms,
+            demote_docs=demote_docs,
+            rationale_intent=bool(
+                {tok for tok in _search_tokens(question)} & _QUERY_WHY_WORDS
+            ),
+        ),
+        priority_ids=_entry_point_priority(G, terms),
     )
     # Relational-intent verbs ("calls", "uses", ...) describe the relation the
     # question asks about, not a symbol to seed from; drop them from the
