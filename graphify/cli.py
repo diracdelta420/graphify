@@ -1149,6 +1149,168 @@ def _record_extract_cost(
         print(f"[graphify extract] warning: could not write {cost_path}: {exc}", file=sys.stderr)
 
 
+def _emit_extract_receipt(
+    graphify_out: Path,
+    *,
+    target: Path,
+    detection: dict,
+    merged: dict,
+    backend: str | None,
+    model: str | None,
+    deep_mode: bool,
+    code_only: bool,
+    token_budget: "int | None",
+    max_concurrency: "int | None",
+    semantic_cache_hits: int,
+    semantic_cache_misses: int,
+    partial: bool,
+    allow_partial: bool,
+    stats: dict,
+    started_at,
+    started_monotonic: float,
+    graph_nodes: "int | None",
+    graph_edges: "int | None",
+    artifacts: dict,
+    graph_before: "dict | None" = None,
+    publication_outcome: str | None = None,
+    previous_graph_preserved: bool | None = None,
+) -> None:
+    """Write one versioned experiment receipt under graphify-out/receipts/ (G14).
+
+    Records what the run did and what it could measure; unavailable values stay
+    ``null`` in the versioned template and the reason is listed under
+    ``limitations``. Best effort: telemetry must never fail an extraction.
+    """
+    try:
+        from datetime import datetime, timezone
+        from graphify.receipt import build_receipt, corpus_fingerprint, write_receipt
+        from graphify.watch import _git_head
+        from graphify.export import _graphify_version
+
+        def _budget(resolver: str, default=None):
+            """Effective value of one budget knob, None if it cannot be read."""
+            try:
+                from graphify import llm as _llm
+                fn = getattr(_llm, resolver)
+                return fn(default) if default is not None else fn()
+            except Exception:  # noqa: BLE001 - a receipt must not fail on a knob
+                return None
+
+        files = [
+            f for flist in (detection.get("files") or {}).values()
+            if isinstance(flist, list) for f in flist
+        ]
+        nodes = [n for n in merged.get("nodes", []) if isinstance(n, dict)]
+        identity_collisions = sum(1 for n in nodes if n.get("identity_collision_with"))
+        provenance_violations = sum(1 for n in nodes if not n.get("source_file"))
+        rejected = int(merged.get("out_of_scope_dropped") or 0) + int(
+            merged.get("rationale_stubs_dropped") or 0
+        )
+        dispatched = stats.get("files_dispatched")
+        partial_files = stats.get("files_partial")
+        uncovered = stats.get("files_uncovered")
+        covered = (
+            None if dispatched is None
+            else max(0, int(dispatched) - int(partial_files or 0) - int(uncovered or 0))
+        )
+        ratio = round(covered / dispatched, 4) if dispatched and covered is not None else None
+        planned = stats.get("chunks_planned")
+        executed = stats.get("chunks_executed")
+        revision = _git_head(cwd=target)
+        receipt = build_receipt(
+            command="extract",
+            graphify={"version": _graphify_version(), "git_revision": revision},
+            repository={
+                "root": str(target),
+                "revision": revision,
+                "corpus_fingerprint": corpus_fingerprint(files),
+            },
+            extraction={
+                "mode": "deep" if deep_mode else "standard",
+                "deep": bool(deep_mode),
+                "code_only": bool(code_only),
+                "backend": backend,
+                "model": model,
+            },
+            token_budgets={
+                "chunk_budget": token_budget,
+                "max_input_tokens": _budget("_resolve_max_input_tokens"),
+                "max_output_tokens": _budget("_resolve_max_tokens", None),
+                "context_safety_margin": _budget("_resolve_context_safety_margin"),
+                "max_retry_depth": _budget("_resolve_max_retry_depth"),
+                "max_concurrency": max_concurrency,
+            },
+            inventory={
+                "total": len(files),
+                **{
+                    kind: len((detection.get("files") or {}).get(kind) or [])
+                    for kind in ("code", "document", "paper", "image", "video")
+                },
+            },
+            cache={
+                "semantic_hits": semantic_cache_hits,
+                "semantic_misses": semantic_cache_misses,
+            },
+            chunks={
+                "planned": planned,
+                "executed": executed,
+                "succeeded": executed,
+                "failed": (
+                    int(planned) - int(executed)
+                    if planned is not None and executed is not None else None
+                ),
+            },
+            inference={
+                "input_tokens": merged.get("input_tokens"),
+                "output_tokens": merged.get("output_tokens"),
+            },
+            timing={
+                "started_at": started_at.isoformat(),
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "wall_seconds": round(time.monotonic() - started_monotonic, 2),
+            },
+            graph={
+                "nodes_before": (graph_before or {}).get("nodes"),
+                "nodes_after": graph_nodes,
+                "edges_before": (graph_before or {}).get("edges"),
+                "edges_after": graph_edges,
+                "identity_collisions": identity_collisions,
+                "provenance_violations": provenance_violations,
+                "rejected_records": rejected,
+            },
+            coverage={
+                "files_dispatched": dispatched,
+                "files_covered": covered,
+                "files_partial": partial_files,
+                "files_uncovered": uncovered,
+                "ratio": ratio,
+            },
+            publication={
+                "outcome": publication_outcome or (
+                    "partial_promoted" if partial and allow_partial
+                    else "incomplete_promoted" if partial
+                    else "promoted"
+                ),
+                "previous_graph_preserved": (
+                    previous_graph_preserved
+                    if previous_graph_preserved is not None else False
+                ),
+            },
+            artifacts=dict(artifacts),
+            limitations=[
+                "inference_seconds unavailable: the backend does not expose "
+                "per-request telemetry on this path",
+                "retry classifications are not yet instrumented per chunk",
+            ],
+        )
+        write_receipt(receipt, graphify_out)
+    except Exception as exc:  # noqa: BLE001 - telemetry must never break extraction
+        print(
+            f"[graphify extract] warning: could not write the run receipt: {exc}",
+            file=sys.stderr,
+        )
+
+
 def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int:
     """Drop nodes/edges/hyperedges owned by ``stale_sources`` from graph.json
     in place. Returns the number of nodes removed.
@@ -4771,6 +4933,12 @@ def dispatch_command(cmd: str) -> None:
         # Unlike the skill.md path (which runs through Claude Code subagents),
         # this calls extract_corpus_parallel directly using whichever backend
         # has an API key set.
+        from datetime import datetime as _dt, timezone as _tz
+        _run_started_at = _dt.now(_tz.utc)
+        _run_t0 = time.monotonic()
+        # Values branches gather for the experiment receipt (G14).
+        _receipt_stats: dict = {}
+        _receipt_graph_before: "dict | None" = None
         if len(sys.argv) < 3:
             print(
                 "Usage: graphify extract <path> [--backend gemini|kimi|claude|openai|deepseek|ollama] "
@@ -5080,6 +5248,13 @@ def dispatch_command(cmd: str) -> None:
             excluded_files = list(detection.get("excluded_files", []))
             unchanged_total = sum(len(v) for v in detection.get("unchanged_files", {}).values())
             saved_graph = _read_graph_for_extraction(existing_graph_path)
+            # Kept after saved_graph is released: the receipt reports the
+            # pre-run shape of the graph (G14).
+            _receipt_graph_before = (
+                {"nodes": len(saved_graph.get("nodes") or []),
+                 "edges": len(saved_graph.get("links") or saved_graph.get("edges") or [])}
+                if isinstance(saved_graph, dict) else None
+            )
             # #1909: derive the prune set from the existing graph itself, not
             # just the manifest. A file that became excluded without ever
             # being manifest-listed (every pre-#1897 graph is in this state)
@@ -5911,6 +6086,13 @@ def dispatch_command(cmd: str) -> None:
                         f"pass --allow-partial to overwrite a larger existing graph anyway.",
                         file=sys.stderr,
                     )
+                _receipt_stats.update(
+                    files_dispatched=len(uncached_paths),
+                    files_partial=len(_partial_semantic_files),
+                    files_uncovered=len(_omitted_files),
+                    chunks_planned=_chunk_stats.get("total"),
+                    chunks_executed=_chunk_stats.get("succeeded"),
+                )
                 try:
                     _save_semantic_cache(
                         fresh.get("nodes", []),
@@ -6193,6 +6375,37 @@ def dispatch_command(cmd: str) -> None:
                     "[graphify extract] no incremental changes detected "
                     "(--no-cluster); outputs left untouched."
                 )
+                _emit_extract_receipt(
+                    graphify_out,
+                    target=target,
+                    detection=detection,
+                    merged={"nodes": [], "edges": [], "input_tokens": 0, "output_tokens": 0},
+                    backend=backend,
+                    model=model,
+                    deep_mode=deep_mode,
+                    code_only=code_only,
+                    token_budget=cli_token_budget,
+                    max_concurrency=cli_max_concurrency,
+                    semantic_cache_hits=sem_cache_hits,
+                    semantic_cache_misses=sem_cache_misses,
+                    partial=False,
+                    allow_partial=cli_allow_partial,
+                    stats=_receipt_stats,
+                    started_at=_run_started_at,
+                    started_monotonic=_run_t0,
+                    graph_nodes=(
+                        (_receipt_graph_before or {}).get("nodes")
+                        if _receipt_graph_before else None
+                    ),
+                    graph_edges=(
+                        (_receipt_graph_before or {}).get("edges")
+                        if _receipt_graph_before else None
+                    ),
+                    artifacts={"graph_json": str(existing_graph_path)},
+                    graph_before=_receipt_graph_before,
+                    publication_outcome="no_changes",
+                    previous_graph_preserved=True,
+                )
                 try:
                     _save_manifest(
                         _manifest_files,
@@ -6361,6 +6574,29 @@ def dispatch_command(cmd: str) -> None:
                         "deleted_files": len(deleted_files),
                     },
                 )
+            _emit_extract_receipt(
+                graphify_out,
+                target=target,
+                detection=detection,
+                merged=merged,
+                backend=backend,
+                model=model,
+                deep_mode=deep_mode,
+                code_only=code_only,
+                token_budget=cli_token_budget,
+                max_concurrency=cli_max_concurrency,
+                semantic_cache_hits=sem_cache_hits,
+                semantic_cache_misses=sem_cache_misses,
+                partial=bool(_extraction_incomplete),
+                allow_partial=cli_allow_partial,
+                stats=_receipt_stats,
+                started_at=_run_started_at,
+                started_monotonic=_run_t0,
+                graph_nodes=len(merged["nodes"]),
+                graph_edges=len(merged["edges"]),
+                artifacts={"graph_json": str(graph_json_path)},
+                graph_before=_receipt_graph_before,
+            )
             try:
                 if has_path:
                     _save_extract_manifest()
@@ -6627,6 +6863,32 @@ def dispatch_command(cmd: str) -> None:
                     "semantic_cache_misses": sem_cache_misses,
                 },
             )
+        _emit_extract_receipt(
+            graphify_out,
+            target=target,
+            detection=detection,
+            merged=merged,
+            backend=backend,
+            model=model,
+            deep_mode=deep_mode,
+            code_only=code_only,
+            token_budget=cli_token_budget,
+            max_concurrency=cli_max_concurrency,
+            semantic_cache_hits=sem_cache_hits,
+            semantic_cache_misses=sem_cache_misses,
+            partial=bool(_extraction_incomplete),
+            allow_partial=cli_allow_partial,
+            stats=_receipt_stats,
+            started_at=_run_started_at,
+            started_monotonic=_run_t0,
+            graph_nodes=G.number_of_nodes(),
+            graph_edges=G.number_of_edges(),
+            artifacts={
+                "graph_json": str(graph_json_path),
+                "analysis_json": str(analysis_path),
+            },
+            graph_before=_receipt_graph_before,
+        )
         # extract intentionally stops at graph.json + analysis; the report and
         # community labels are produced by `cluster-only` (or an agent's Step 5).
         # Point standalone users at it so communities get named (#1097).

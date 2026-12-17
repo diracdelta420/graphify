@@ -129,3 +129,27 @@ def test_code_only_run_with_no_tokens_writes_nothing(monkeypatch, tmp_path):
     _run_extract(monkeypatch, corpus, out_dir)
     assert (out_dir / "graphify-out" / "graph.json").exists()
     assert not (out_dir / "graphify-out" / "cost.json").exists()
+
+
+def test_each_extract_run_writes_a_versioned_receipt(monkeypatch, setup):
+    """G14: the receipt carries the reproducibility fields the ledger only hints at."""
+    corpus, out_dir = setup
+    _run_extract(monkeypatch, corpus, out_dir)
+
+    receipts = out_dir / "graphify-out" / "receipts"
+    latest = json.loads((receipts / "latest.json").read_text(encoding="utf-8"))
+    run_files = [p for p in receipts.glob("*.json") if p.name != "latest.json"]
+    assert len(run_files) == 1
+    assert latest["schema"] == "graphify.receipt/v1"
+    assert latest["command"] == "extract"
+    assert latest["graphify"]["version"]
+    assert latest["extraction"]["backend"] == "claude"
+    assert latest["inventory"]["total"] == 2
+    assert latest["inference"]["input_tokens"] == 100
+    assert latest["inference"]["output_tokens"] == 40
+    assert latest["timing"]["wall_seconds"] >= 0
+    assert latest["publication"]["outcome"] == "promoted"
+    assert latest["graph"]["nodes_after"] > 0
+    # Unavailable values are explicit nulls with a recorded reason, never absent.
+    assert latest["retry_classifications"] == {}
+    assert latest["limitations"]
