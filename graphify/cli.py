@@ -3995,6 +3995,21 @@ def dispatch_command(cmd: str) -> None:
             print(f"error: graph.json not found at {graph_path}", file=sys.stderr)
             sys.exit(1)
         _enforce_graph_size_cap_or_exit(graph_path)
+        if root is not None and Path(root).is_absolute():
+            # source_file paths are stored repo-relative, so an absolute
+            # --root never matches them by prefix (#2534). Wrapper scripts
+            # (graphify-repo.py and friends) pass exactly the scan root that the
+            # graph was built from; when it equals the graph's recorded root,
+            # dropping it makes the hierarchy attach normally instead of failing
+            # the whole tree artifact. Any other absolute root still fails loudly.
+            from graphify.build import _infer_merge_root
+            inferred = _infer_merge_root(graph_path)
+            try:
+                same_root = inferred is not None and Path(root).resolve() == Path(inferred).resolve()
+            except OSError:
+                same_root = False
+            if same_root:
+                root = None
         if output_path is None:
             output_path = graph_path.parent / "GRAPH_TREE.html"
         try:

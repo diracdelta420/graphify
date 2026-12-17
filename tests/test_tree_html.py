@@ -362,3 +362,16 @@ def test_tree_cli_unwritable_output_exits_1_with_diagnostics(tmp_path):
     assert "error:" in r.stderr, r.stderr
     assert "Traceback" not in r.stderr, r.stderr
     assert "wrote" not in r.stdout, r.stdout
+
+
+def test_tree_cli_accepts_the_absolute_scan_root(tmp_path):
+    """The wrapper invocation passes --root <scan root> while source_file paths
+    are stored repo-relative; that used to match 0 files and fail the artifact
+    (#2534). An absolute root equal to the graph's recorded root is redundant,
+    so it is accepted; an unrelated absolute root still fails (test above)."""
+    out = _write_graph(tmp_path, _graph({"pkg/a.py": "func_a", "pkg/sub/b.py": "func_b"}))
+    (out / ".graphify_root").write_text(str(tmp_path.resolve()), encoding="utf-8")
+    r = _run(["tree", "--root", str(tmp_path)], tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "wrote" in r.stdout, r.stdout
+    assert (tmp_path / "graphify-out" / "GRAPH_TREE.html").exists()
