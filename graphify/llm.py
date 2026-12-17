@@ -173,6 +173,9 @@ BACKENDS: dict[str, dict] = {
         "pricing": {"input": 0.0, "output": 0.0},
         "temperature": 0,
         "max_tokens": 16384,
+        # The native /api/chat endpoint takes format="json"; the /v1 fallback
+        # takes response_format and is probed like any other compat server.
+        "json_mode": True,
     },
     "gemini": {
         # GEMINI_BASE_URL points the backend at any OpenAI-compatible server for
@@ -198,6 +201,10 @@ BACKENDS: dict[str, dict] = {
         "env_key": "OPENAI_API_KEY",
         "model_env_key": "GRAPHIFY_OPENAI_MODEL",
         "max_tokens": 16384,
+        # Official API and the local OpenAI-compatible servers this backend is
+        # pointed at support JSON object mode; a server that does not is
+        # detected on the first rejected request and disabled for the process.
+        "json_mode": True,
         "pricing": {"input": 0.40, "output": 1.60},  # USD per 1M tokens
         # Default (gpt-4.1-mini) accepts temperature=0. Reasoning models
         # (o1/o3/o4/gpt-5) reject any explicit temperature and have it omitted
@@ -358,6 +365,91 @@ def _resolve_max_tokens(default: int) -> int:
         except ValueError:
             pass
     return default
+
+
+def _resolve_context_safety_margin(default: int = 2000) -> int:
+    """Slack reserved between the estimated prompt and the model's context.
+
+    ``GRAPHIFY_CONTEXT_SAFETY_MARGIN`` (tokens, >= 0) overrides the default
+    used when deriving Ollama's ``num_ctx``. A negative or non-numeric value is
+    ignored with a warning rather than silently clamped.
+    """
+    raw = os.environ.get("GRAPHIFY_CONTEXT_SAFETY_MARGIN", "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        print(
+            f"[graphify] GRAPHIFY_CONTEXT_SAFETY_MARGIN={raw!r} is not a "
+            f"non-negative integer; using {default}.",
+            file=sys.stderr,
+        )
+        return default
+    return value
+
+
+def _resolve_max_input_tokens() -> int | None:
+    """Optional hard cap on one request's estimated input tokens.
+
+    ``GRAPHIFY_MAX_INPUT_TOKENS`` bounds per-request input independently of the
+    model's context window (which also has to hold the output). Packing clamps
+    its budget to this value so an over-configured --token-budget cannot
+    overfill a small model's context.
+    """
+    raw = os.environ.get("GRAPHIFY_MAX_INPUT_TOKENS", "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        print(
+            f"[graphify] GRAPHIFY_MAX_INPUT_TOKENS={raw!r} is not a positive "
+            "integer; ignoring it.",
+            file=sys.stderr,
+        )
+        return None
+    return value
+
+
+# Endpoints that rejected response_format in this process. Capability is
+# discovered at runtime: an OpenAI-compatible server may or may not implement
+# the request feature, and assuming it does must cost ONE rejected request, not
+# every chunk of the run.
+_JSON_MODE_REJECTED: set[str] = set()
+
+
+def _json_mode_enabled(backend: str) -> bool:
+    """Whether to ask this backend for constrained JSON output.
+
+    Explicit ``GRAPHIFY_JSON_MODE=1/0`` always wins. Otherwise a backend
+    declares the capability in its config (``json_mode``), and a runtime
+    rejection disables it for the rest of the process.
+    """
+    raw = os.environ.get("GRAPHIFY_JSON_MODE", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return bool((BACKENDS.get(backend) or {}).get("json_mode")) and backend not in _JSON_MODE_REJECTED
+
+
+def _looks_like_unsupported_response_format(exc: BaseException) -> bool:
+    """A request rejected because the endpoint does not implement response_format."""
+    status = getattr(exc, "status_code", None)
+    if status not in (400, 404, 422, None):
+        return False
+    text = str(exc).lower()
+    return (
+        "response_format" in text
+        or "json_object" in text
+        or "json mode" in text
+        or "format" in text and "json" in text
+    )
 
 
 def _openai_max_tokens_kwarg(backend: str, max_tokens: int) -> dict[str, int]:
@@ -1695,7 +1787,8 @@ def _ollama_request_extras(user_message: str, max_completion_tokens: int,
     # The system prompt is measured rather than assumed: a flat 400 was short
     # of the ~760 tokens the extraction prompt really takes.
     estimated_input = _estimate_prompt_tokens(user_message) + _estimate_prompt_tokens(system_prompt)
-    auto_num_ctx = min(estimated_input + max_completion_tokens + 2000, 131072)
+    safety_margin = _resolve_context_safety_margin()
+    auto_num_ctx = min(estimated_input + max_completion_tokens + safety_margin, 131072)
     auto_num_ctx = max(auto_num_ctx, 8192)
     if num_ctx_raw:
         try:
@@ -1771,20 +1864,34 @@ def _call_ollama_native(
     }
     if _thinking_disabled_via_env():
         body["think"] = False
+    if _json_mode_enabled("ollama"):
+        # Native constrained output: Ollama's `format: "json"` keeps the reply
+        # parseable instead of prose. Detected-and-disabled if rejected.
+        body["format"] = "json"
     try:
         data = client.post(f"{root}/api/chat", body=body, cast_to=object)
     except APIStatusError as exc:
+        if exc.status_code == 400 and "format" in body:
+            body.pop("format", None)
+            _JSON_MODE_REJECTED.add("ollama")
+            print(
+                "[graphify] ollama rejected format=json; retrying without "
+                "constrained output (JSON mode disabled for this process).",
+                file=sys.stderr,
+            )
+            data = client.post(f"{root}/api/chat", body=body, cast_to=object)
         # Ollama also 404s on an unknown model; surface that instead of
         # marking a real Ollama server as non-native.
-        if exc.status_code not in (404, 405) or "model" in str(exc).lower():
+        elif exc.status_code not in (404, 405) or "model" in str(exc).lower():
             raise
-        _OLLAMA_NO_NATIVE.add(root)
-        print(
-            f"[graphify] {root}/api/chat is not available; falling back to the "
-            "OpenAI-compatible /v1 endpoint, which ignores num_ctx.",
-            file=sys.stderr,
-        )
-        return None
+        else:
+            _OLLAMA_NO_NATIVE.add(root)
+            print(
+                f"[graphify] {root}/api/chat is not available; falling back to the "
+                "OpenAI-compatible /v1 endpoint, which ignores num_ctx.",
+                file=sys.stderr,
+            )
+            return None
     data = data or {}
     message = data.get("message") or {}
     finish_reason = "length" if data.get("done_reason") == "length" else "stop"
@@ -1875,13 +1982,29 @@ def _call_openai_compat(
             **_ollama_request_extras(user_message, max_completion_tokens,
                                      kwargs["messages"][0]["content"]),
         }
+    json_mode = _json_mode_enabled(backend)
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
     native = None
     if backend == "ollama" and extra_body is None:
         native = _call_ollama_native(client, base_url, kwargs, user_message, images or [])
     if native is not None:
         raw_content, input_tokens, output_tokens, finish_reason = native
     else:
-        resp = client.chat.completions.create(**kwargs)
+        try:
+            resp = client.chat.completions.create(**kwargs)
+        except Exception as exc:  # noqa: BLE001 - only a capability rejection is retried
+            if not (json_mode and _looks_like_unsupported_response_format(exc)):
+                raise
+            _JSON_MODE_REJECTED.add(backend)
+            print(
+                f"[graphify] {backend or 'backend'} rejected response_format="
+                "json_object; retrying without constrained output (JSON mode "
+                "disabled for this process).",
+                file=sys.stderr,
+            )
+            kwargs.pop("response_format", None)
+            resp = client.chat.completions.create(**kwargs)
         if not resp.choices or resp.choices[0].message is None:
             raise ValueError("LLM returned empty or filtered response")
         raw_content = resp.choices[0].message.content
@@ -2626,9 +2749,21 @@ def _pack_chunks_by_tokens(
     Oversized splittable documents are pre-split into ``FileSlice`` units by
     ``expand_oversized_files`` before packing (#1369), so the old "one file
     larger than the budget" case no longer silently drops content.
+
+    ``GRAPHIFY_MAX_INPUT_TOKENS`` clamps the effective budget: the configured
+    chunk budget and the model's per-request input ceiling are different
+    limits, and the smaller one wins.
     """
     if token_budget <= 0:
         raise ValueError(f"token_budget must be positive, got {token_budget}")
+    _max_input = _resolve_max_input_tokens()
+    if _max_input is not None and token_budget > _max_input:
+        print(
+            f"[graphify] token budget {token_budget} clamped to "
+            f"GRAPHIFY_MAX_INPUT_TOKENS={_max_input}",
+            file=sys.stderr,
+        )
+        token_budget = _max_input
 
     by_dir: dict[Path, "list[Path | FileSlice]"] = {}
     for f in files:
