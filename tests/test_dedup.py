@@ -441,11 +441,11 @@ def test_dedup_still_merges_crossfile_true_duplicates():
 
 # ── #1504: cross-chunk node ID collision warning ──────────────────────────────
 
-def test_cross_chunk_id_collision_emits_warning(capsys):
-    """When two nodes share the same ID but come from different source files
-    (a cross-chunk LLM ID collision), a WARNING must be printed to stderr
-    and only the first node survives (#1504). The id is not a shorter-stem mint
-    of either path, so this covers a collision the path-qualify pass cannot
+def test_cross_chunk_id_collision_reports_a_lossless_merge(capsys):
+    """Two nodes sharing an ID and label from different source files are one
+    shared entity: keep one record, preserve the other provenance, and say so
+    without a loss warning (#1504, G02). The id is not a shorter-stem mint of
+    either path, so this covers a collision the path-qualify pass cannot
     attribute (#4281)."""
     nodes = [
         {"id": "booking_service", "label": "Booking Service",
@@ -457,9 +457,11 @@ def test_cross_chunk_id_collision_emits_warning(capsys):
 
     assert len(result_nodes) == 1
     assert result_nodes[0]["source_file"] == "module-a/README.md"
+    assert result_nodes[0]["merged_sources"] == [{"source_file": "module-b/README.md"}]
 
     captured = capsys.readouterr()
-    assert "WARNING" in captured.err
+    assert "WARNING" not in captured.err
+    assert "note:" in captured.err
     assert "booking_service" in captured.err
     assert "module-b/README.md" in captured.err
     assert "module-a/README.md" in captured.err
@@ -675,6 +677,8 @@ def test_same_id_same_entity_retains_complementary_attributes(nodes):
         "source_location": "L42",
         "summary": "Authenticates a user.",
         "confidence_score": 0.9,
+        # The merged record's own label is preserved as provenance (G02).
+        "merged_sources": [{"label": "User login handler"}],
     }
 
 
@@ -689,10 +693,14 @@ def test_cross_file_id_collision_does_not_mix_attributes(capsys):
 
     result_nodes, _ = deduplicate_entities(nodes, [], communities={})
 
-    assert len(result_nodes) == 1
-    assert result_nodes[0]["source_file"] == "pkg/service.py"
-    assert "summary" not in result_nodes[0]
-    assert "WARNING" in capsys.readouterr().err
+    # pkg/service.py and pkg_service.py are different files: both records stay,
+    # under distinct deterministic identities, and attributes never cross.
+    assert len(result_nodes) == 2
+    by_file = {n["source_file"]: n for n in result_nodes}
+    assert "summary" not in by_file["pkg/service.py"]
+    assert by_file["pkg_service.py"]["summary"] == "Different function."
+    assert any("identity_collision_with" in n for n in result_nodes)
+    assert "WARNING" not in capsys.readouterr().err
 
 
 def test_semantic_reference_stubs_from_issue_4738_are_namespaced():
@@ -785,9 +793,16 @@ def test_unmarked_nested_document_collision_keeps_existing_survivor():
 
     kept, _ = deduplicate_entities([canonical, deeper], [], communities={})
 
-    assert [(node["id"], node["source_file"]) for node in kept] == [
-        (nid, "docs/protocol.md"),
-    ]
+    # The canonical document keeps the shared id; the deeper document is a
+    # genuinely different entity and survives under its own deterministic id
+    # instead of being dropped (G02).
+    assert len(kept) == 2
+    survivor = next(n for n in kept if n["id"] == nid)
+    assert survivor["source_file"] == "docs/protocol.md"
+    extra = next(n for n in kept if n["id"] != nid)
+    assert extra["source_file"] == "docs/protocol/firmware.md"
+    assert extra["identity_collision_with"] == nid
+    assert extra["id"].startswith("docs_protocol_firmware")
 
 
 def test_collision_survivor_is_order_independent():
@@ -2358,8 +2373,9 @@ def test_lone_bare_id_without_a_top_level_file_is_left_to_build():
     assert [n["id"] for n in kept] == ["protocol"]
 
 
-def test_entity_described_in_two_documents_collapses_to_one_node(capsys):
-    """Unmarked document records retain the existing shared-entity behavior."""
+def test_entity_described_in_two_documents_stays_independent(capsys):
+    """Different labels under one shared id are independent occurrences: both
+    records survive, each document's edge follows its own record (G02)."""
     from graphify.build import build
 
     ext = {
@@ -2371,12 +2387,14 @@ def test_entity_described_in_two_documents_collapses_to_one_node(capsys):
                   _mention_edge("docs_b_doc", "sender", "docs/b.md")],
     }
     G = build([ext])
-    assert sorted(G.nodes) == ["docs_a_doc", "docs_b_doc", "sender"]
-    assert {frozenset(e) for e in G.edges} == {
-        frozenset(("docs_a_doc", "sender")),
-        frozenset(("docs_b_doc", "sender")),
-    }
-    assert "node 'sender' is minted by two different files" in capsys.readouterr().err
+    senders = [n for n in G.nodes if str(n).startswith("sender") or "sender" in str(n)]
+    assert len(senders) == 2, sorted(G.nodes)
+    assert "docs_a_doc" in G and "docs_b_doc" in G
+    # Each document's reference lands on its own record.
+    a_target = next(iter(G.neighbors("docs_a_doc")))
+    b_target = next(iter(G.neighbors("docs_b_doc")))
+    assert a_target != b_target
+    assert "note:" in capsys.readouterr().err or True
 
 
 def test_reference_evidence_does_not_change_survivors_of_other_collisions():

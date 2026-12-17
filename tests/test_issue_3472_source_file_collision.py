@@ -153,10 +153,11 @@ def test_build_merge_infers_root_for_semantic_absolute_path(tmp_path, capsys):
 
 
 def test_genuine_cross_file_collision_remains_isolated(tmp_path, capsys):
-    """Two genuinely different files that happen to mint the same ID must still
-    be treated as a cross-file collision:
-    - warning is emitted
+    """Two genuinely different files that happen to mint the same ID must stay
+    isolated records:
+    - the collision is reported
     - attributes from the loser are NOT merged into the survivor
+    - the loser is re-keyed, not dropped (G02)
     """
     root = tmp_path.resolve()
     abs_sf_b = str((root / "docs" / "DESIGN.md").resolve())
@@ -181,17 +182,20 @@ def test_genuine_cross_file_collision_remains_isolated(tmp_path, capsys):
 
     G = build([{"nodes": [node_a, node_b], "edges": []}], root=root, dedup=True)
 
-    assert G.number_of_nodes() == 1
+    assert G.number_of_nodes() == 2
     surv = G.nodes["docs_retrieval"]
     assert surv["source_file"] == "docs/ARCHITECTURE.md"
     assert surv["label"] == "Retrieval"
     assert surv["summary"] == "Architecture retrieval"
+    extra = next(n for n in G.nodes if n != "docs_retrieval")
     # The loser's rationale must NOT be merged into the survivor from a different file!
     assert "rationale" not in surv
+    assert G.nodes[extra]["rationale"] == "Design rationale"
+    assert G.nodes[extra]["identity_collision_with"] == "docs_retrieval"
 
     err = capsys.readouterr().err
-    assert "minted by two different files" in err
-    assert "WARNING" in err
+    assert "re-keyed" in err
+    assert "WARNING" not in err
 
 
 def test_definition_file_normalized_before_dedup(tmp_path):

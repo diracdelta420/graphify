@@ -112,8 +112,9 @@ def test_shared_module_import_prints_no_collision_warning(tmp_path: Path, capsys
     assert "WARNING" not in err
 
 
-def test_mixed_module_collision_still_warns(tmp_path: Path, capsys):
+def test_mixed_module_collision_is_reported_and_both_kept(tmp_path: Path, capsys):
     # Control: a module node colliding with a non-module node is a real collision.
+    # Nothing is lost now: the non-module record is re-keyed and reported.
     nodes = _foundation_nodes(tmp_path)
     module_id = next(n["id"] for n in nodes if n.get("type") == "module")
     nodes.append({
@@ -124,13 +125,15 @@ def test_mixed_module_collision_still_warns(tmp_path: Path, capsys):
     })
     capsys.readouterr()
 
-    deduplicate_entities(nodes, [], communities={})
+    # root lets the absolute CKit path relativize, so a portable identity exists.
+    deduplicate_entities(nodes, [], communities={}, root=tmp_path)
 
     err = capsys.readouterr().err
-    assert f"node '{module_id}' is minted by two different files" in err
+    assert "re-keyed" in err
+    assert "minted by two different files" not in err
 
 
-def test_module_namespace_collision_still_warns(capsys):
+def test_module_namespace_collision_is_reported_and_both_kept(capsys):
     # Regression: a module and a namespace sharing an id are distinct entities;
     # only a group of one shared type under one label is exempt.
     nodes = [
@@ -141,10 +144,11 @@ def test_module_namespace_collision_still_warns(capsys):
     deduplicate_entities(nodes, [], communities={})
 
     err = capsys.readouterr().err
-    assert "node 'shared_id' is minted by two different files" in err
+    assert "re-keyed" in err
+    assert "minted by two different files" not in err
 
 
-def test_differently_named_modules_collision_still_warns(capsys):
+def test_differently_named_modules_collision_is_reported_and_both_kept(capsys):
     nodes = [
         {"id": "shared_id", "type": "module", "label": "Foundation", "source_file": "a.swift"},
         {"id": "shared_id", "type": "module", "label": "Other", "source_file": "b.swift"},
@@ -153,4 +157,5 @@ def test_differently_named_modules_collision_still_warns(capsys):
     deduplicate_entities(nodes, [], communities={})
 
     err = capsys.readouterr().err
-    assert "node 'shared_id' is minted by two different files" in err
+    assert "re-keyed" in err
+    assert "minted by two different files" not in err

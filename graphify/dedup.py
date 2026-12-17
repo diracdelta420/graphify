@@ -704,6 +704,14 @@ def _report_id_collision(nid: str, survivor: dict, losers: list[dict]) -> None:
                 )
         elif _defines_id(survivor) and not _defines_id(loser):
             continue  # the loser only references the entity the survivor defines
+        elif _norm(lose_label) == _norm(keep_label):
+            # One entity observed in two files: merged, not lost.
+            print(
+                f"[graphify] note: node '{nid}' was observed in both "
+                f"'{keep_file}' and '{lose_file}'; keeping one record and "
+                f"preserving the second provenance in merged_sources.",
+                file=sys.stderr,
+            )
         else:
             print(
                 f"[graphify] WARNING: node '{nid}' is minted by two different files — "
@@ -1131,6 +1139,159 @@ def _remap_hyperedge_members(hyperedges: list[dict], remap: dict[str, str]) -> N
         he["nodes"] = rewired
 
 
+def _collision_disposition(
+    a: dict, b: dict, *, nid: str = "", root: Path | None = None,
+    mentions: "frozenset | set" = frozenset(),
+    outranked: "frozenset | set" = frozenset(),
+) -> str:
+    """How a record ``b`` sharing an id with survivor ``a`` must be treated.
+
+    ``"merge"``     one entity observed twice: merge attributes and provenance.
+    ``"reference"`` b only references the entity a defines: keep b's provenance,
+                    never import its attributes (they belong to another file).
+    ``"split"``     genuinely different entities: keep both under distinct ids.
+
+    Evidence, strongest first: same source file; identical normalized label with
+    compatible kind and both sourced; b is a mention, a reference stub, an
+    outranked non-AST definer, or a non-definer of an id a defines; one side has
+    no source at all (the sourced record is the located entity); otherwise the
+    id is ambiguous. Provenance-less records are never merged on label alone
+    (#1178).
+    """
+    file_a, file_b = a.get("source_file") or "", b.get("source_file") or ""
+    label_a, label_b = _norm(a.get("label")), _norm(b.get("label"))
+    kind_a, kind_b = a.get("file_type"), b.get("file_type")
+    same_kind = not (kind_a and kind_b and kind_a != kind_b)
+    type_a, type_b = a.get("type"), b.get("type")
+    same_kind = same_kind and not (type_a and type_b and type_a != type_b)
+    if file_a and file_a == file_b:
+        # Same file: one entity. A semantic record enriches the AST one (#2091),
+        # and two fragments of one document are the same entity observed twice.
+        return "merge"
+    if label_a and label_a == label_b and file_a and file_b and same_kind:
+        return "merge"
+    if not file_a or not file_b:
+        return "reference"
+    if nid:
+        rank_b = _rank_path(file_b, root)
+        if (nid, rank_b) in mentions or (nid, rank_b) in outranked:
+            return "reference"
+    if _is_reference_stub(a) or _is_reference_stub(b):
+        return "reference"
+    if _defines_id(a) and not _defines_id(b):
+        return "reference"
+    if _defines_id(b) and not _defines_id(a):
+        return "reference"
+    return "split"
+
+
+_PROVENANCE_KEYS = ("source_file", "source_location", "label", "file_type", "_origin")
+
+
+def _record_provenance(survivor: dict, loser: dict) -> None:
+    """Keep the losing record's provenance on a deliberately merged survivor."""
+    def provenance(node: dict) -> dict:
+        return {
+            key: node[key] for key in _PROVENANCE_KEYS
+            if isinstance(node.get(key), (str, int, float)) and node[key] != ""
+        }
+
+    own = provenance(survivor)
+    record = {k: v for k, v in provenance(loser).items() if own.get(k) != v}
+    if not record:
+        return
+    kept = [m for m in survivor.get("merged_sources", []) if isinstance(m, dict)]
+    if record not in kept:
+        survivor["merged_sources"] = [*kept, record]
+
+
+_SEMANTIC_CATEGORY = {
+    "code": "ref", "document": "doc", "concept": "concept",
+    "rationale": "rationale", "paper": "paper", "image": "image",
+}
+
+
+def _canonical_collision_id(
+    nid: str, node: dict, root: Path | None, taken: set[str],
+) -> str:
+    """Deterministic canonical id for a record that lost an id collision.
+
+    Composite of the repository-relative source stem, the entity category and
+    the normalized label (G02), so the same record gets the same id on every
+    run and two files can never mint it for different entities. ``taken`` is
+    the whole graph's id set; a residual clash is salted with the source anchor
+    and an ordinal, in that order, never with arrival order.
+    """
+    rank_path = _rank_path(node.get("source_file") or "", root)
+    if re.match(r"^(?:[A-Za-z]:/|//|/)", rank_path):
+        # An absolute path that could not be made repo-relative: minting an id
+        # from it would bake the checkout location into graph.json (#2618).
+        # The caller fails closed on merging provenance instead.
+        return None
+    stem = _full_stem(rank_path) if rank_path else ""
+    # A document-ish record from a file that already has its own file node is
+    # an occurrence of that document, not a second document: fold into it.
+    if stem and stem in taken and str(node.get("file_type") or "") in (
+        "document", "paper", "image",
+    ):
+        return stem
+    category = _SEMANTIC_CATEGORY.get(str(node.get("file_type") or ""), "entity")
+    entity = normalize_id(str(node.get("label") or "").split("(", 1)[0]) or normalize_id(nid)
+    base = normalize_id("_".join(part for part in (stem, category, entity) if part))
+    if not base:
+        base = normalize_id(f"{category}_{nid}") or "entity"
+    location = normalize_id(str(node.get("source_location") or ""))
+    candidate = base
+    ordinal = 2
+    while candidate in taken:
+        candidate = normalize_id(
+            f"{base}_{location}_{ordinal}" if location else f"{base}_{ordinal}"
+        )
+        ordinal += 1
+    return candidate
+
+
+def _rewire_split_endpoints(
+    edges: list[dict], hyperedges: "list[dict] | None",
+    splits: dict[str, dict], root: Path | None,
+) -> int:
+    """Point each endpoint at the record its own provenance belongs to.
+
+    ``splits`` maps an old id to ``{"survivor": id, "by_source": {path: id}}``.
+    An edge carries the file it was extracted from; when that file owns a
+    re-keyed record the endpoint follows it, otherwise the canonical survivor
+    is used (fail closed, never a guess). Returns the number of ambiguous
+    endpoints resolved to the survivor.
+    """
+    ambiguous = 0
+
+    def resolve(value, source_file) -> str:
+        nonlocal ambiguous
+        split = splits.get(value)
+        if split is None:
+            return value
+        target = split["by_source"].get(_rank_path(str(source_file or ""), root))
+        if target is None:
+            ambiguous += 1
+            return split["survivor"]
+        return target
+
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        sf = edge.get("source_file")
+        for key in ("source", "target", "from", "to"):
+            if key in edge:
+                edge[key] = resolve(edge[key], sf)
+    for he in hyperedges or []:
+        if not isinstance(he, dict):
+            continue
+        members = he.get("nodes")
+        if isinstance(members, list):
+            he["nodes"] = [resolve(m, he.get("source_file")) for m in members]
+    return ambiguous
+
+
 def deduplicate_entities(
     nodes: list[dict],
     edges: list[dict],
@@ -1218,25 +1379,81 @@ def deduplicate_entities(
         else:
             dropped[nid].append(node)
 
-    # Gap-fill each survivor from its SAME-SOURCE losers, applied in deterministic
-    # _collision_rank order (best loser first). Merging here — not incrementally in
-    # the loop above — keeps the merged attributes independent of chunk arrival
-    # order with 3+ colliding records, preserving the #1851 order-independence
-    # contract (#2091 review).
-    for nid, losers in dropped.items():
+    # Collision resolution (G02). Sharing an id is not proof of sharing an
+    # entity, and dropping the loser is not proof of preserving the graph:
+    #   - same normalized label + kind => one entity: merge attributes and
+    #     provenance into the survivor (merged_sources);
+    #   - otherwise => genuinely different entities: re-key every loser from its
+    #     own source path so BOTH records stay independently retrievable.
+    # Endpoints are then rewired by the provenance of the edge/hyperedge itself,
+    # never by arrival order. Merged attributes are applied in deterministic
+    # _collision_rank order, keeping the #1851 order-independence contract.
+    rekeyed: list[dict] = []
+    splits: dict[str, dict] = {}
+    taken = {n.get("id") for n in nodes if isinstance(n.get("id"), str)}
+    taken.discard("")
+    for nid in sorted(dropped):
         survivor = seen_ids[nid]
-        same_source = sorted(
-            (l for l in losers if _same_source_entity(survivor, l)),
-            key=lambda l: _collision_rank(l, root_resolved, mentions, outranked),
-        )
-        for loser in same_source:
-            survivor = _merge_missing_attributes(survivor, loser)
+        survivor_source = _rank_path(survivor.get("source_file") or "", root_resolved)
+        by_source: dict[str, str] = {}
+        if survivor_source:
+            by_source[survivor_source] = nid
+        merged_losers: list[dict] = []
+        for loser in sorted(
+            dropped[nid],
+            key=lambda l: (_collision_rank(l, root_resolved, mentions, outranked),
+                           str(l.get("id")), str(l.get("source_file")), str(l.get("label"))),
+        ):
+            disposition = _collision_disposition(
+                survivor, loser, nid=nid, root=root_resolved,
+                mentions=mentions, outranked=outranked,
+            )
+            if disposition in ("merge", "reference"):
+                if disposition == "merge":
+                    survivor = _merge_missing_attributes(survivor, loser)
+                    merged_losers.append(loser)
+                _record_provenance(survivor, loser)
+                continue
+            new_id = _canonical_collision_id(nid, loser, root_resolved, taken)
+            if new_id is None:
+                # No portable canonical identity can be derived: keep the
+                # evidence on the survivor rather than dropping it or leaking
+                # an absolute path into an id.
+                survivor = _merge_missing_attributes(survivor, loser)
+                _record_provenance(survivor, loser)
+                merged_losers.append(loser)
+                continue
+            if new_id in seen_ids:
+                # The canonical target already exists (e.g. the file's own
+                # node): keep the evidence there, never duplicate it.
+                _record_provenance(seen_ids[new_id], loser)
+                loser_source = _rank_path(loser.get("source_file") or "", root_resolved)
+                if loser_source and loser_source not in by_source:
+                    by_source[loser_source] = new_id
+                continue
+            taken.add(new_id)
+            record = dict(loser)
+            record["id"] = new_id
+            record["identity_collision_with"] = nid
+            rekeyed.append(record)
+            loser_source = _rank_path(loser.get("source_file") or "", root_resolved)
+            if loser_source and loser_source not in by_source:
+                by_source[loser_source] = new_id
         seen_ids[nid] = survivor
+        if len(by_source) > 1:
+            splits[nid] = {"survivor": nid, "by_source": by_source}
+        if merged_losers:
+            _report_id_collision(nid, survivor, merged_losers)
+    if rekeyed:
+        _rewire_split_endpoints(edges, valid_hyperedges, splits, root_resolved)
+        print(
+            f"[graphify] note: {len(rekeyed)} node record(s) shared an id with a "
+            f"different entity and were re-keyed to their own source-qualified "
+            f"identity instead of being dropped (G02).",
+            file=sys.stderr,
+        )
 
-    for nid, losers in dropped.items():
-        _report_id_collision(nid, seen_ids[nid], losers)
-
-    unique_nodes = list(seen_ids.values())
+    unique_nodes = list(seen_ids.values()) + sorted(rekeyed, key=lambda n: n["id"])
 
     if len(unique_nodes) <= 1:
         return unique_nodes, edges
