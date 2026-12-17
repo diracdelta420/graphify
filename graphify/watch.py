@@ -2584,6 +2584,43 @@ def _topology_from_graph(G) -> dict:
     return data
 
 
+def _links_with_build_only_edges(G, raw_links: "list[dict]") -> list[dict]:
+    """Raw extraction records plus the edges only the BUILT graph has.
+
+    The in-memory simple graph is a projection (parallel edges, reciprocal
+    arcs and distinct relations between one pair collapse there), while the
+    raw extraction records miss edges the build itself adds (alias-index
+    endpoint reconciliation, external stubs, ...). Writing either list alone
+    loses information (G04). Union them: every raw record verbatim, then one
+    link for each built edge whose ``(source, target, relation)`` key is not
+    already covered - in either orientation, because undirected storage may
+    swap endpoints.
+    """
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for link in raw_links or []:
+        if not isinstance(link, dict):
+            continue
+        out.append(dict(link))
+        key = (link.get("source"), link.get("target"), link.get("relation"))
+        seen.add(key)
+        seen.add((key[1], key[0], key[2]))
+    for u, v, data in G.edges(data=True):
+        source = data.get("_src", u)
+        target = data.get("_tgt", v)
+        key = (source, target, data.get("relation"))
+        if key in seen:
+            continue
+        seen.add(key)
+        seen.add((key[1], key[0], key[2]))
+        out.append({
+            "source": source,
+            "target": target,
+            **{k: val for k, val in data.items() if k not in ("_src", "_tgt")},
+        })
+    return out
+
+
 def _check_shrink(
     force: bool,
     existing_data: dict,
@@ -4366,7 +4403,18 @@ def _rebuild_code_inner(
         labels_json = json.dumps({str(k): v for k, v in sorted(curated_labels.items())}, ensure_ascii=False, indent=2) + "\n"
         pending_labels_json = json.dumps({str(k): v for k, v in sorted(pending_labels.items())}, ensure_ascii=False, indent=2) + "\n"
         graph_tmp = out / ".graph.tmp.json"
-        json_written = to_json(G, communities, str(graph_tmp), force=True, built_at_commit=commit, community_labels=labels)
+        json_written = to_json(
+            G, communities, str(graph_tmp), force=True, built_at_commit=commit,
+            community_labels=labels,
+            # The in-memory simple graph is a projection: reciprocal calls,
+            # multiple call sites and distinct relations between one pair all
+            # collapse there. Write the reconciled raw links plus any edge only
+            # the build added, so graph.json stays the canonical lossless
+            # record (G04), exactly as the cluster-only path does (#3999).
+            original_links=_links_with_build_only_edges(
+                G, result.get("links") or result.get("edges") or [],
+            ),
+        )
         if not json_written:
             return False
         candidate_graph_data = json.loads(graph_tmp.read_text(encoding="utf-8"))
