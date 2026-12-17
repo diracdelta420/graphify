@@ -137,3 +137,27 @@ def test_extract_files_direct_applies_attribution(tmp_path):
 
     assert result["nodes"][0]["source_file"] == "docs/guide.md"
     assert result["nodes"][0]["referenced_file"] == "pkg/core.py"
+
+
+def test_path_traversal_attribution_is_contained(tmp_path):
+    """A model-supplied ``../`` path is never read or trusted as the source.
+
+    It may name a real file outside the corpus, but attribution stays on the
+    dispatched document and the claimed path is kept as inert reference data.
+    """
+    root = tmp_path / "proj"
+    doc = root / "docs" / "guide.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("# guide\n", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("outside the corpus\n", encoding="utf-8")
+    result = {
+        "nodes": [_node("escape_node", "../secret.txt")],
+        "edges": [], "hyperedges": [],
+    }
+
+    llm._attribute_semantic_sources(result, [doc], root)
+
+    node = result["nodes"][0]
+    assert node["source_file"] == "docs/guide.md"
+    assert node["referenced_file"] == "../secret.txt"
+    assert node["metadata"]["graphify_reference_stub"] is True

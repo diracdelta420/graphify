@@ -1330,6 +1330,37 @@ def _sanitize_fragment(parsed: dict) -> dict:
     return parsed
 
 
+def _complete_fragment(result: dict) -> dict:
+    """Fill fields every consumer needs but a smaller model routinely omits.
+
+    Applied at the extraction boundary (after parsing, before evidence
+    binding), never inside the parser - ``_parse_llm_json`` stays a pure JSON
+    recovery function whose output tests can compare verbatim.
+
+    Only safe defaults are filled, never identity or evidence:
+      - ``file_type`` defaults to ``"concept"`` (the same default build applies);
+      - a missing ``label`` falls back to the id (display only);
+      - an unstated edge ``confidence`` becomes ``INFERRED`` - never
+        ``EXTRACTED``, which downstream reads as verbatim, AST-derived evidence;
+      - edge ``weight`` defaults to 1.0.
+    """
+    if not isinstance(result, dict):
+        return result
+    for node in result.get("nodes") or []:
+        if isinstance(node, dict):
+            if not node.get("file_type"):
+                node["file_type"] = "concept"
+            if not node.get("label") and node.get("id") is not None:
+                node["label"] = str(node["id"])
+    for edge in result.get("edges") or []:
+        if isinstance(edge, dict):
+            if not edge.get("confidence"):
+                edge["confidence"] = "INFERRED"
+            if edge.get("weight") is None:
+                edge["weight"] = 1.0
+    return result
+
+
 # Keys that identify an extraction fragment. Used to tell the graph object
 # apart from a brace that merely appeared in the model's narration (#2882).
 _FRAGMENT_KEYS = ("nodes", "edges", "hyperedges")
@@ -2629,6 +2660,7 @@ def extract_files_direct(
     # the model actually saw (text_files, same cap as _read_files); images are
     # excluded (binary, unverifiable). Best-effort — never abort extraction.
     if isinstance(result, dict):
+        _complete_fragment(result)
         try:
             _n_attributed = _attribute_semantic_sources(result, files, root)
             if _n_attributed:
