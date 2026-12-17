@@ -6446,6 +6446,7 @@ def dispatch_command(cmd: str) -> None:
                         graph_path=existing_graph_path,
                         prune_sources=_raw_prune_sources or None,
                         root=target,
+                        retain_partial_sources=not cli_allow_partial,
                     )
                 except RuntimeError as exc:
                     # Existing graph present but unparseable: refuse to
