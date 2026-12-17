@@ -2879,6 +2879,32 @@ def dispatch_command(cmd: str) -> None:
         except Exception as exc:
             print(f"error: could not load graph: {exc}", file=sys.stderr)
             sys.exit(1)
+        if "--categories" in sys.argv:
+            # Role-separated hub analysis (G12): one mixed degree ranking lets
+            # mechanically repeated records outrank the architecture.
+            from graphify.analyze import architecture_hubs as _architecture_hubs
+            hubs = _architecture_hubs(G, top_n=top_n)
+            if as_json:
+                print(json.dumps(hubs, indent=2))
+            else:
+                titles = {
+                    "code_hubs": "Code hubs",
+                    "dependency_hubs": "Dependency hubs",
+                    "call_hubs": "Runtime call hubs",
+                    "document_concepts": "Document concepts",
+                    "test_hubs": "Test relationships",
+                    "cross_module": "Cross-module coupling",
+                }
+                for key, title in titles.items():
+                    print(f"{title}:")
+                    rows = hubs.get(key) or []
+                    if key == "cross_module":
+                        for row in rows:
+                            print(f"  {row['modules'][0]} <-> {row['modules'][1]} - {row['edges']} edges")
+                    else:
+                        for rank, n in enumerate(rows, 1):
+                            print(f"  {rank}. {_sanitize_label(str(n['label']))} - {n['degree']} edges")
+            return
         gods = _god_nodes(G, top_n=top_n, exclude_hubs_percentile=gn_exclude_hubs)
         if as_json:
             print(json.dumps(gods, indent=2))

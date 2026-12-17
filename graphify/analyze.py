@@ -161,6 +161,117 @@ def god_nodes(G: nx.Graph, top_n: int = 10,
     return result
 
 
+# Hub roles are analysed over their own edge sets. A single degree ranking
+# lets mechanically repeated records (file imports, module anchors, repeated
+# doc concepts) outrank the architecture they merely describe (G12).
+_IMPORT_HUB_RELATIONS = frozenset({
+    "imports", "imports_from", "depends_on", "requires",
+})
+_CALL_HUB_RELATIONS = frozenset({"calls", "indirect_call", "instantiates"})
+
+
+def _hub_label(G: nx.Graph, nid) -> str:
+    return str(G.nodes[nid].get("label") or nid)
+
+
+def _ranked_hubs(G: nx.Graph, counter: dict, top_n: int) -> list[dict]:
+    """Ranked hub rows, each qualified with whether it is an external stub.
+
+    ``external`` is the qualification the spec asks for: a third-party package
+    or builtin type can legitimately top a dependency view, but a reader must
+    be able to tell it apart from an entity the repository owns.
+    """
+    rows = []
+    for nid, degree in sorted(
+        counter.items(), key=lambda kv: (-kv[1], str(kv[0])),
+    )[:top_n]:
+        if degree <= 0:
+            continue
+        data = G.nodes[nid]
+        rows.append({
+            "id": nid,
+            "label": _hub_label(G, nid),
+            "degree": degree,
+            "external": bool(data.get("external")) or data.get("type") == "external",
+        })
+    return rows
+
+
+def _module_bucket(G: nx.Graph, nid) -> str:
+    """Top-level directory a node belongs to, or "" for a root-level file."""
+    path = str(G.nodes[nid].get("source_file") or "").replace("\\", "/")
+    parts = [part for part in path.split("/") if part]
+    return parts[0] if len(parts) > 1 else ""
+
+
+def architecture_hubs(G: nx.Graph, top_n: int = 10) -> dict:
+    """Separate hub analyses per architectural role (G12).
+
+    Each view is computed independently so a generic external symbol, a common
+    data type or a repeated documentation reference cannot dominate one mixed
+    ranking without qualification:
+    - ``code_hubs`` - most connected real code entities;
+    - ``dependency_hubs`` - degree over import-family edges;
+    - ``call_hubs`` - degree over runtime call edges;
+    - ``document_concepts`` - most connected concept/document nodes;
+    - ``test_hubs`` - most connected nodes in test paths;
+    - ``cross_module`` - top-level module pairs by edges between them.
+    """
+    code: dict = {}
+    concepts: dict = {}
+    tests: dict = {}
+    for nid, data in G.nodes(data=True):
+        degree = G.degree(nid)
+        source = str(data.get("source_file") or "")
+        parts = {p.lower() for p in source.replace("\\", "/").split("/")}
+        name = source.replace("\\", "/").rsplit("/", 1)[-1]
+        if "test" in parts or "tests" in parts or name.startswith("test_"):
+            tests[nid] = degree
+        if not (data.get("external") or data.get("type") == "external"):
+            # "Document concept" means documented: a document/paper node, or a
+            # concept recorded from a document-ish source. A generic stub, a
+            # dependency name from package.json or a code symbol is not one.
+            suffix = Path(source.replace("\\", "/")).suffix.lower()
+            if data.get("file_type") in ("document", "paper") or suffix in (
+                ".md", ".mdx", ".rst", ".txt", ".adoc", ".pdf",
+            ):
+                concepts[nid] = degree
+        elif (
+            source
+            and not _is_file_node(G, nid)
+            and not _is_json_key_node(G, nid)
+        ):
+            code[nid] = degree
+    dependency: dict = {}
+    calls: dict = {}
+    cross: dict = {}
+    for u, v, data in G.edges(data=True):
+        relation = str(data.get("relation") or "")
+        if relation in _IMPORT_HUB_RELATIONS:
+            dependency[u] = dependency.get(u, 0) + 1
+            dependency[v] = dependency.get(v, 0) + 1
+        elif relation in _CALL_HUB_RELATIONS:
+            calls[u] = calls.get(u, 0) + 1
+            calls[v] = calls.get(v, 0) + 1
+        left, right = _module_bucket(G, u), _module_bucket(G, v)
+        if left and right and left != right:
+            pair = tuple(sorted((left, right)))
+            cross[pair] = cross.get(pair, 0) + 1
+    return {
+        "code_hubs": _ranked_hubs(G, code, top_n),
+        "dependency_hubs": _ranked_hubs(G, dependency, top_n),
+        "call_hubs": _ranked_hubs(G, calls, top_n),
+        "document_concepts": _ranked_hubs(G, concepts, top_n),
+        "test_hubs": _ranked_hubs(G, tests, top_n),
+        "cross_module": [
+            {"modules": list(pair), "edges": count}
+            for pair, count in sorted(
+                cross.items(), key=lambda kv: (-kv[1], kv[0]),
+            )[:top_n]
+        ],
+    }
+
+
 def surprising_connections(
     G: nx.Graph,
     communities: dict[int, list[str]] | None = None,

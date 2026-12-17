@@ -962,6 +962,7 @@ def _run_cli() -> None:
         print("    --top N                 how many to show (default 10)")
         print("    --graph <path>          path to graph.json (default graphify-out/graph.json)")
         print("    --json                  emit JSON instead of text")
+        print("    --categories            separate code/dependency/call/doc/test/module hub views")
         print("  cycles                  detect circular import dependencies at the file level")
         print("    --max-length N          maximum cycle length to report (default 5)")
         print("    --top N                 maximum number of cycles to show (default 20)")
