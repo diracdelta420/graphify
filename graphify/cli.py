@@ -3972,6 +3972,11 @@ def dispatch_command(cmd: str) -> None:
             # would silently flatten, so fail loudly instead (#2534).
             print(f"error: {exc}", file=sys.stderr)
             sys.exit(1)
+        except OSError as exc:
+            # Output path unwritable/full, unreadable graph, ...: a clean
+            # diagnostic instead of a traceback (G13).
+            print(f"error: could not write the tree output: {exc}", file=sys.stderr)
+            sys.exit(1)
         size_kb = out.stat().st_size / 1024
         print(f"wrote {out} ({size_kb:.1f} KB)")
         print(f"open with: xdg-open {out}  (or file://{out.resolve()})")

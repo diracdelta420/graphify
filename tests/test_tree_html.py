@@ -351,3 +351,14 @@ def test_tree_cli_negative_cap_does_not_write_html(tmp_path):
     assert "--max-children must be nonnegative" in result.stderr
     assert "Traceback" not in result.stderr and "wrote" not in result.stdout
     assert not (out / "GRAPH_TREE.html").exists()
+
+
+def test_tree_cli_unwritable_output_exits_1_with_diagnostics(tmp_path):
+    _write_graph(tmp_path, _graph({"pkg/a.py": "func_a"}))
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()  # a directory where the HTML file should go
+    r = _run(["tree", "--output", str(blocked)], tmp_path)
+    assert r.returncode == 1, r.stdout
+    assert "error:" in r.stderr, r.stderr
+    assert "Traceback" not in r.stderr, r.stderr
+    assert "wrote" not in r.stdout, r.stdout
