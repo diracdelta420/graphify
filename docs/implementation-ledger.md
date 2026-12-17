@@ -298,6 +298,41 @@ local inference server was available in this session).
   and experiment scheduling. Graphify exposes budgets and the receipt contract
   and does not implement either.
 
+## Consolidation (final)
+
+- Branch: ``v8`` - this repository's default branch (``origin/HEAD ->
+  origin/v8``); there is no separate ``main``/``master``.
+- Working tree: clean; all implementation, tests, documentation and the
+  receipts contract are committed in coherent commits.
+- Remote: ``origin`` = https://github.com/diracdelta420/graphify. The remote
+  ``v8`` still points at the pre-session commit ``08d047a1``; the local branch
+  is 23+ commits ahead and fast-forward.
+- Open pull requests at consolidation: **0** (GitHub API), so none were
+  superseded or needed closing.
+- Concurrent remote changes: none (``git fetch origin`` left ``origin/v8``
+  unchanged; 0 commits behind).
+- Final gates: non-serial suite ``13378 passed, 121 skipped, 5 xfailed``;
+  serial suite ``293 passed, 3 skipped``.
+- Integration manifests (``.claude-plugin/*``, ``.codex-plugin/*``,
+  ``gemini-extension.json``) stay at 0.9.130: no release version was cut, and
+  merging does not authorise deployment. The graph manifest was refreshed by
+  ``graphify update .``.
+- Deployment status: **not deployed**. The production Graphify installation
+  and production graphs were not replaced.
+
+### Push blocker
+
+``git push origin v8`` cannot be completed from this environment:
+
+- the HTTPS credential store holds credentials only for
+  ``gitea.diracdelta.kozow.com``, not github.com;
+- no ``gh``/``hub`` CLI or GitHub token is available;
+- the local SSH key is not authorised by GitHub (``Permission denied
+  (publickey)``).
+
+No force-push or alternate remote was attempted. Once GitHub credentials are
+provided, the consolidation is a fast-forward: ``git push origin v8``.
+
 ## Remaining limitations
 
 - Dense-document chunk planning (G07) and failure-specific retry remediation
