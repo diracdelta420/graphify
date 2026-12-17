@@ -2768,6 +2768,58 @@ def _estimate_file_tokens(unit: "Path | FileSlice") -> int:
     return len(_TOKENIZER.encode(content, disallowed_special=())) + (_PER_FILE_OVERHEAD_CHARS // _CHARS_PER_TOKEN)
 
 
+_OUTPUT_ESTIMATE_CACHE: "dict[tuple, int]" = {}
+
+
+def _estimate_output_tokens(unit: "Path | FileSlice") -> int:
+    """Estimate the extraction OUTPUT a unit induces, not just its input size.
+
+    A short, entity-dense document can need more completion budget than a long
+    repetitive one. The proxy counts the structures the extractor turns into
+    items (headings, code fences, inline code, list groups, callables) at a
+    conservative ~12 tokens per item. It only ever closes chunks earlier, never
+    merges them, so an imperfect proxy cannot cause truncation that the input
+    budget alone would have avoided.
+    """
+    if isinstance(unit, FileSlice):
+        key: tuple = ("slice", str(unit_path(unit)), unit.start, unit.end)
+    else:
+        try:
+            st = Path(unit).stat()
+            key = ("file", str(unit), st.st_size, st.st_mtime_ns)
+        except OSError:
+            key = ("file", str(unit), None, None)
+    cached = _OUTPUT_ESTIMATE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if not isinstance(unit, FileSlice) and _is_vision_image(unit):
+        estimate = 64  # one reference node per image
+    else:
+        try:
+            if isinstance(unit, FileSlice):
+                text = read_slice_text(unit)
+            elif Path(unit).suffix.lower() == ".pdf":
+                text = _pdf_text_for_estimate(Path(unit))
+            else:
+                text = _read_source_text(Path(unit), warn=False)
+        except Exception:  # noqa: BLE001 - an unreadable unit is simply unknown
+            text = ""
+        text = text[:_FILE_CHAR_CAP]
+        if not text:
+            estimate = 64
+        else:
+            signals = len(re.findall(r"^#{1,6}\s", text, re.M))
+            signals += text.count("```") // 2
+            signals += len(re.findall(r"`[^`\n]+`", text))
+            signals += len(re.findall(r"^\s*[-*]\s", text, re.M)) // 3
+            signals += len(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\s*\(", text))
+            estimate = max(64, signals * 12)
+    if len(_OUTPUT_ESTIMATE_CACHE) > 4096:
+        _OUTPUT_ESTIMATE_CACHE.clear()
+    _OUTPUT_ESTIMATE_CACHE[key] = estimate
+    return estimate
+
+
 def _pack_chunks_by_tokens(
     files: "list[Path | FileSlice]",
     token_budget: int,
@@ -2805,24 +2857,42 @@ def _pack_chunks_by_tokens(
     current: "list[Path | FileSlice]" = []
     current_tokens = 0
     current_images = 0
+    # Output capacity is a separate limit from input capacity: a chunk that
+    # fits the context can still truncate mid-JSON. Plan against both.
+    output_budget = _resolve_max_tokens(8192)
+    current_output = 0
+    output_bound_chunks = 0
 
     for directory in sorted(by_dir):
         for unit in by_dir[directory]:
             cost = _estimate_file_tokens(unit)
+            out_cost = _estimate_output_tokens(unit)
             is_image = not isinstance(unit, FileSlice) and _is_vision_image(unit)
             over_budget = current_tokens + cost > token_budget
             over_images = is_image and current_images >= _MAX_IMAGES_PER_CHUNK
-            if current and (over_budget or over_images):
+            over_output = current_output + out_cost > output_budget
+            if current and (over_budget or over_images or over_output):
+                if over_output and not over_budget and not over_images:
+                    output_bound_chunks += 1
                 chunks.append(current)
                 current = []
                 current_tokens = 0
                 current_images = 0
+                current_output = 0
             current.append(unit)
             current_tokens += cost
             current_images += is_image
+            current_output += out_cost
 
     if current:
         chunks.append(current)
+    if output_bound_chunks:
+        print(
+            f"[graphify] chunk planning: split {output_bound_chunks} chunk(s) "
+            f"early on estimated output size (budget {output_budget} tokens) "
+            "to avoid truncation",
+            file=sys.stderr,
+        )
     return chunks
 
 
