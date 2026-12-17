@@ -1568,6 +1568,31 @@ def _response_is_hollow(raw_content: str | None, parsed: dict) -> bool:
 _HOLLOW_BACKOFF_S = (2.0, 8.0)
 
 
+def _hollow_fingerprint(raw_content: str | None, result: dict) -> str:
+    """Identify the RESPONSE, not the request, so a repeated hollow answer is
+    recognisable as the same failure.
+
+    A backend that deterministically refuses, rate-limits or answers in prose
+    returns the same bytes (or at least the same empty shape with the same token
+    counts) every time. Retrying that identical request with backoff cannot
+    change the outcome, so the adaptive-retry layer stops after the first
+    repeat instead of spending every configured attempt (#G08).
+    """
+    if raw_content and raw_content.strip():
+        return hashlib.sha256(raw_content.strip().encode("utf-8", "replace")).hexdigest()
+    # Empty/whitespace content: the token counts are the only observable shape.
+    # output_tokens alone is not enough (two different failures can share it),
+    # so include the input side and the item counts too.
+    shape = (
+        result.get("input_tokens", 0),
+        result.get("output_tokens", 0),
+        len(result.get("nodes") or []),
+        len(result.get("edges") or []),
+        len(result.get("hyperedges") or []),
+    )
+    return "empty:" + ":".join(str(part) for part in shape)
+
+
 def _mark_hollow(result: dict, raw_content: str | None, backend: str | None) -> dict:
     """Label a hollow response so adaptive retry retries it, without bisecting.
 
@@ -1596,6 +1621,7 @@ def _mark_hollow(result: dict, raw_content: str | None, backend: str | None) -> 
             file=sys.stderr,
         )
         result["finish_reason"] = "hollow"
+        result["_hollow_fingerprint"] = _hollow_fingerprint(raw_content, result)
     return result
 
 
@@ -2847,6 +2873,7 @@ def _extract_with_adaptive_retry(
         for _delay in (_HOLLOW_BACKOFF_S if max_depth > 0 else ()):
             if result.get("finish_reason") != "hollow":
                 break
+            _previous_fp = result.get("_hollow_fingerprint")
             print(
                 f"[graphify] retrying the same chunk of {len(chunk)} in {_delay:g}s "
                 f"after a hollow response",
@@ -2856,6 +2883,22 @@ def _extract_with_adaptive_retry(
             result = extract_files_direct(
                 chunk, backend=backend, api_key=api_key, model=model, root=root, deep_mode=deep_mode
             )
+            # A byte-identical (or shape-identical) hollow answer proves the
+            # failure is persistent, not transient: retrying the same request
+            # again cannot change it. Stop here instead of burning every
+            # configured attempt (#G08). Only an unchanged fingerprint stops the
+            # loop; a different hollow shape still gets the next backoff.
+            if (
+                result.get("finish_reason") == "hollow"
+                and _previous_fp
+                and result.get("_hollow_fingerprint") == _previous_fp
+            ):
+                print(
+                    "[graphify] the retry returned an identical hollow response "
+                    f"(fingerprint {str(_previous_fp)[:12]}); not retrying again",
+                    file=sys.stderr,
+                )
+                break
     except Exception as exc:  # noqa: BLE001 — re-raise unless it's a known context overflow or timeout
         is_timeout = _looks_like_timeout(exc)
         if not (_looks_like_context_exceeded(exc) or is_timeout):
