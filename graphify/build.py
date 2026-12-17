@@ -3111,6 +3111,28 @@ def _tier_replacement_sources(
     return new_ast_sources, new_sem_sources
 
 
+def _partial_replacement_sources(chunks: list, root: "str | None") -> set[str]:
+    """Normalized sources whose latest extraction was incomplete.
+
+    ``_partial_files`` rides the semantic result for truncated/hollow chunks
+    and failed slices. Keeping those sources OUT of the replace set retains
+    their previous valid contribution (G10): an incomplete extraction must not
+    silently erase data it did not manage to regenerate. The new partial items
+    are still merged in additively, and the source stays unstamped in the
+    manifest so the next run retries it.
+    """
+    out: set[str] = set()
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        for value in chunk.get("_partial_files") or []:
+            if not isinstance(value, (str, Path)):
+                continue
+            norm = _norm_source_file(str(value), root)
+            out.add(norm if norm else str(value))
+    return out
+
+
 def merge_raw_extraction(
     new: dict,
     graph_path: str | Path,
@@ -3118,6 +3140,7 @@ def merge_raw_extraction(
     root: "str | Path | None" = None,
     *,
     ast_sources: "Iterable[str | Path] | None" = None,
+    retain_partial_sources: bool = True,
 ) -> dict:
     """Merge the existing raw graph.json forward into a fresh raw extraction
     (the ``extract --no-cluster`` incremental path, #2169).
@@ -3168,6 +3191,18 @@ def merge_raw_extraction(
     new_ast_sources, new_sem_sources = _tier_replacement_sources(
         [new], root=_eff_root, ast_sources=ast_sources
     )
+    if retain_partial_sources:
+        _retained_partial = new_sem_sources & _partial_replacement_sources(
+            [new], _eff_root
+        )
+        if _retained_partial:
+            new_sem_sources -= _retained_partial
+            print(
+                f"[graphify] retained the previous graph data for "
+                f"{len(_retained_partial)} partially extracted source file(s); "
+                f"they stay unstamped and will be retried.",
+                file=sys.stderr,
+            )
     new_sources: set[str] = new_ast_sources | new_sem_sources
 
     # "Replace" wins over a contradictory "delete" of the same source (#1796),
@@ -3262,6 +3297,7 @@ def build_merge(
     dedup_llm_backend: str | None = None,
     root: str | Path | None = None,
     ast_sources: "Iterable[str | Path] | None" = None,
+    retain_partial_sources: bool = True,
 ) -> nx.Graph:
     """Load existing graph.json and return it merged with ``new_chunks``.
 
@@ -3342,6 +3378,18 @@ def build_merge(
     new_ast_sources, new_sem_sources = _tier_replacement_sources(
         new_chunks, root=_replace_root, ast_sources=ast_sources
     )
+    if retain_partial_sources:
+        _retained_partial = new_sem_sources & _partial_replacement_sources(
+            new_chunks, _replace_root
+        )
+        if _retained_partial:
+            new_sem_sources -= _retained_partial
+            print(
+                f"[graphify] retained the previous graph data for "
+                f"{len(_retained_partial)} partially extracted source file(s); "
+                f"they stay unstamped and will be retried.",
+                file=sys.stderr,
+            )
     new_sources: set[str] = new_ast_sources | new_sem_sources
     # True on-disk baseline for the #479 shrink accounting at the end (#2497):
     # the rebind below removes the re-extracted sources' old nodes from

@@ -6202,6 +6202,9 @@ def dispatch_command(cmd: str) -> None:
             "output_tokens": ast_result.get("output_tokens", 0) + sem_result.get("output_tokens", 0),
             "extracted_sources": list(ast_result.get("extracted_sources", [])),
             "failed_sources": list(ast_result.get("failed_sources", [])),
+            # Incomplete semantic sources: build_merge/merge_raw_extraction keep
+            # their previous valid contribution instead of replacing it (G10).
+            "_partial_files": sorted(_partial_semantic_files),
         }
 
         graph_json_path = graphify_out / "graph.json"
@@ -6644,6 +6647,7 @@ def dispatch_command(cmd: str) -> None:
                     dedup=not no_dedup,
                     dedup_llm_backend=dedup_backend,
                     root=target,
+                    retain_partial_sources=not cli_allow_partial,
                 )
                 _shrink = _handle_unverified_semantic_shrink(
                     G.graph.get("_unverified_semantic_shrink") if hasattr(G, "graph") else None,
