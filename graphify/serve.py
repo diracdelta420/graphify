@@ -894,6 +894,54 @@ _QUERY_DOC_SUFFIXES = (".md", ".rst", ".txt", ".yml", ".yaml", ".toml", ".cfg", 
 _QUERY_DOC_DIRS = frozenset({"doc", "docs", "example", "examples"})
 
 
+_SOURCE_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _candidate_needles(terms: list[str]) -> list[str]:
+    """Trigram-prefilter needles for the terms, including morphological prefixes.
+
+    The scorer's ``_source_match`` accepts a term whose prefix is a path token
+    (``configured`` ~ ``config.py``), but the trigram prefilter only sees
+    strings containing the whole term - so without the prefixes the relevant
+    node is never scored at all. Extra prefixes only widen the candidate
+    SUPERSET; the exact predicates still decide. Capped so a long identifier
+    cannot explode the needle list.
+    """
+    out: list[str] = []
+    for term in terms:
+        out.append(term)
+        extra = 0
+        for cut in range(len(term) - 1, 3, -1):
+            if extra >= 12:
+                break
+            out.append(term[:cut])
+            extra += 1
+    return list(dict.fromkeys(out))
+
+
+def _source_match(term: str, source: str) -> bool:
+    """Whether a query term names part of a node's source path.
+
+    Exact containment first. Then a conservative morphological variant: a
+    path token and the term sharing a prefix of at least 4 characters
+    (``configured`` -> ``config.py``, ``authentication`` -> ``auth.py``).
+    Source hits never count toward term coverage and carry only the small
+    source bonus, so this adds recall without promoting noise.
+    """
+    if not term or not source:
+        return False
+    if term in source:
+        return True
+    if len(term) < 4:
+        return False
+    for token in _SOURCE_TOKEN_RE.findall(source):
+        if len(token) < 4:
+            continue
+        if token.startswith(term) or term.startswith(token):
+            return True
+    return False
+
+
 def _query_path_weight(
     terms: list[str],
     demote_docs: bool = True,
@@ -1088,7 +1136,9 @@ def _score_query(
     # back to the whole graph when the index isn't selective. The result is
     # identical either way — the per-node scoring below is unchanged and a
     # non-candidate node always scores 0. (IDF above stays a whole-graph statistic.)
-    candidate_ids = _trigram_candidates(G, norm_terms + ([joined] if joined else []))
+    candidate_ids = _trigram_candidates(
+        G, _candidate_needles(norm_terms) + ([joined] if joined else [])
+    )
     scoring_terms = norm_terms
     if candidate_ids is None and getattr(G, "_graphify_one_shot_query", False) and (
         index := G.graph.get("_trigram_index")
@@ -1202,7 +1252,7 @@ def _score_query(
                 substr_value = _SUBSTRING_MATCH_BONUS * w
                 score += substr_value
                 matched += 1
-            if t in source:
+            if _source_match(t, source):
                 source_value = _SOURCE_MATCH_BONUS * w
                 score += source_value
             # Rationale tier (#2293): recall for "why" questions whose words
