@@ -1052,10 +1052,29 @@ def _zero_node_stamped_semantic_sources(
     return healed
 
 
-def _record_extract_cost(graphify_out: Path, input_tokens: int, output_tokens: int, files: int) -> None:
+# Version of one `runs[]` entry's shape. Consumers (experiment adapters, the
+# report generator) can branch on it; unversioned historical entries have no
+# `schema` key and keep their old meaning.
+_COST_LEDGER_SCHEMA = 1
+
+
+def _record_extract_cost(
+    graphify_out: Path,
+    input_tokens: int,
+    output_tokens: int,
+    files: int,
+    extra: "dict | None" = None,
+) -> None:
     """Append this run's token usage to graphify-out/cost.json, the same ledger the
     skill writes, so `graphify extract` refreshes are counted too (#1769). An
-    unreadable ledger is left alone rather than replaced with one run."""
+    unreadable ledger is left alone rather than replaced with one run.
+
+    ``extra`` carries the reproducibility fields of the run (backend, model,
+    mode, graph shape, partial flag, cache counters); they are stored on the
+    same entry so a later experiment can reconstruct what produced the numbers
+    without parsing stderr. Values that are None are omitted. The ledger stays
+    append-only and backward compatible: existing entries and totals are never
+    rewritten."""
     from datetime import datetime, timezone
     from graphify.paths import write_json_atomic
 
@@ -1074,12 +1093,18 @@ def _record_extract_cost(graphify_out: Path, input_tokens: int, output_tokens: i
         except (OSError, ValueError, AttributeError) as exc:
             print(f"[graphify extract] warning: could not read {cost_path}, not updating it: {exc}", file=sys.stderr)
             return
-    cost["runs"].append({
+    entry = {
         "date": datetime.now(timezone.utc).isoformat(),
+        "schema": _COST_LEDGER_SCHEMA,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "files": files,
-    })
+    }
+    if extra:
+        for key, value in extra.items():
+            if value is not None and key not in entry:
+                entry[key] = value
+    cost["runs"].append(entry)
     cost["total_input_tokens"] += input_tokens
     cost["total_output_tokens"] += output_tokens
     try:
@@ -6250,6 +6275,18 @@ def dispatch_command(cmd: str) -> None:
                 _record_extract_cost(
                     graphify_out, merged["input_tokens"], merged["output_tokens"],
                     detection.get("total_files", 0),
+                    extra={
+                        "backend": backend,
+                        "model": model or "",
+                        "mode": "deep" if deep_mode else "standard",
+                        "graph_nodes": len(merged["nodes"]),
+                        "graph_edges": len(merged["edges"]),
+                        "partial": bool(_extraction_incomplete),
+                        "semantic_cache_hits": sem_cache_hits,
+                        "semantic_cache_misses": sem_cache_misses,
+                        "unchanged_files": unchanged_total,
+                        "deleted_files": len(deleted_files),
+                    },
                 )
             try:
                 if has_path:
@@ -6506,6 +6543,16 @@ def dispatch_command(cmd: str) -> None:
             _record_extract_cost(
                 graphify_out, merged["input_tokens"], merged["output_tokens"],
                 detection.get("total_files", 0),
+                extra={
+                    "backend": backend,
+                    "model": model or "",
+                    "mode": "deep" if deep_mode else "standard",
+                    "graph_nodes": G.number_of_nodes(),
+                    "graph_edges": G.number_of_edges(),
+                    "partial": bool(_extraction_incomplete),
+                    "semantic_cache_hits": sem_cache_hits,
+                    "semantic_cache_misses": sem_cache_misses,
+                },
             )
         # extract intentionally stops at graph.json + analysis; the report and
         # community labels are produced by `cluster-only` (or an agent's Step 5).

@@ -64,6 +64,15 @@ def test_each_extract_run_is_added_to_cost_json(monkeypatch, setup, extra):
     assert cost["runs"][0]["output_tokens"] == 40
     assert cost["runs"][0]["files"] == 2
     assert cost["runs"][0]["date"]
+    # Reproducibility fields ride the same entry (G14).
+    run = cost["runs"][0]
+    assert run["schema"] == 1
+    assert run["backend"] == "claude"
+    assert run["mode"] == "standard"
+    assert run["partial"] is False
+    assert run["graph_nodes"] > 0
+    assert run["graph_edges"] >= 0
+    assert "model" in run
 
     # A changed doc is re-extracted, and that run is added on top.
     (corpus / "README.md").write_text("# Notes\nChanged, so it is sent again.\n")
