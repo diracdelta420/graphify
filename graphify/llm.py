@@ -863,6 +863,119 @@ def _bind_node_evidence(result: dict, text_units: "list[Path | FileSlice]", root
     return downgraded
 
 
+# ── Semantic source attribution ──────────────────────────────────────────────
+# The model is asked to copy source_file character-for-character from the
+# dispatched <untrusted_source> block, but it is untrusted output: it can name
+# another corpus file it merely read a reference to, or omit the field. Graphify
+# owns attribution, so the dispatch context repairs what it can prove:
+#   - a missing source_file is filled from the dispatch set when unambiguous
+#     (exactly one file, or an id whose stem matches exactly one dispatched file);
+#   - an item attributed to a real file that was NOT dispatched is re-attributed
+#     to the observing document (when the chunk dispatched exactly one file) and
+#     kept as a REFERENCE: source_file = observer, referenced_file = target.
+#     G03: do not discard a legitimate documentation reference merely because
+#     the referenced code file was not dispatched.
+# Anything ambiguous is left untouched for the #1895 out-of-scope filter, which
+# drops it loudly rather than inventing provenance.
+
+def _dispatch_relpath(path: Path, root: Path) -> str:
+    """Repo-relative POSIX spelling of a dispatched unit, as the prompt shows it."""
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return Path(path).as_posix()
+
+
+def _resolved_source(value: "str | Path", root: Path) -> Path:
+    p = Path(value)
+    if not p.is_absolute():
+        p = root / p
+    try:
+        return p.resolve()
+    except (OSError, RuntimeError):
+        return p
+
+
+def _attribute_semantic_sources(result: dict, units: "list[Path | FileSlice]", root: Path) -> int:
+    """Repair model-supplied source attribution from the dispatch manifest.
+
+    Returns the number of items re-attributed (missing source filled in, or an
+    out-of-scope attribution preserved as a reference on the observing file).
+    Only provable cases are touched; ambiguous ones are left to the caller's
+    out-of-scope filter so no evidence is invented.
+    """
+    if not isinstance(result, dict):
+        return 0
+    rel_by_resolved: dict[Path, str] = {}
+    for u in units:
+        p = unit_path(u)
+        safe = _resolve_under_root(p, root)
+        if safe is None:
+            continue
+        rel_by_resolved.setdefault(safe, _dispatch_relpath(p, root))
+    if not rel_by_resolved:
+        return 0
+    single_rel = next(iter(rel_by_resolved.values())) if len(rel_by_resolved) == 1 else None
+
+    # Stem prefixes a node id may legitimately start with, per dispatched file,
+    # used only to attribute a MISSING source_file (the id's stem is the source
+    # file's stem by the prompt's id contract). Longest first so a nested path
+    # is not shadowed by a shorter suffix of itself.
+    from graphify.ids import make_id
+    from graphify.extractors.base import _file_stem
+
+    prefixes: list[tuple[str, str]] = []
+    for rel in rel_by_resolved.values():
+        stem = make_id(_file_stem(Path(rel)))
+        if stem:
+            prefixes.append((stem, rel))
+    prefixes.sort(key=lambda pair: (-len(pair[0]), pair[0]))
+
+    def _unique_dispatch_for_id(nid: str) -> str | None:
+        if not isinstance(nid, str) or not nid:
+            return None
+        hits = {
+            rel for stem, rel in prefixes
+            if nid == stem or nid.startswith(stem + "_")
+        }
+        return next(iter(hits)) if len(hits) == 1 else None
+
+    attributed = 0
+    for bucket in ("nodes", "edges", "hyperedges"):
+        items = result.get(bucket)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            sf = item.get("source_file")
+            if not sf or not str(sf).strip():
+                target = single_rel or _unique_dispatch_for_id(item.get("id"))
+                if target:
+                    item["source_file"] = target
+                    attributed += 1
+                continue
+            resolved = _resolved_source(sf, root)
+            if resolved in rel_by_resolved or not resolved.is_file():
+                continue  # in scope, or a concept anchor rather than a file
+            # Real corpus file, but not dispatched in this call: the observation
+            # was made in one of the dispatched files. Only re-attribute when the
+            # observer is unambiguous.
+            if single_rel is None:
+                continue
+            original = str(sf)
+            item["source_file"] = single_rel
+            item.setdefault("referenced_file", original)
+            meta = item.get("metadata")
+            if not isinstance(meta, dict):
+                meta = {}
+            meta.setdefault("graphify_reference_stub", True)
+            meta.setdefault("reattributed_from", original)
+            item["metadata"] = meta
+            attributed += 1
+    return attributed
+
+
 # ── Image (vision) handling ───────────────────────────────────────────────────
 # Raster image types a vision model can actually look at. `.svg` is intentionally
 # excluded: it is XML markup, so `_read_files` reads it as text (the model parses
@@ -2367,6 +2480,16 @@ def extract_files_direct(
     # the model actually saw (text_files, same cap as _read_files); images are
     # excluded (binary, unverifiable). Best-effort — never abort extraction.
     if isinstance(result, dict):
+        try:
+            _n_attributed = _attribute_semantic_sources(result, files, root)
+            if _n_attributed:
+                print(
+                    f"[graphify] attributed {_n_attributed} semantic item(s) from "
+                    "the dispatch manifest",
+                    file=sys.stderr,
+                )
+        except Exception as _exc:  # noqa: BLE001 — attribution repair is best-effort
+            print(f"[graphify] source attribution skipped: {_exc}", file=sys.stderr)
         try:
             _n_unverified = _bind_node_evidence(result, text_files, root)
             if _n_unverified:

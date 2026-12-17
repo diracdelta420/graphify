@@ -70,29 +70,53 @@ def test_qualified_and_prettified_labels_do_not_false_positive(tmp_path):
     assert "verification" not in out["charge_card(amount, token)"]
 
 
-def test_document_and_sourceless_nodes_are_never_flagged(tmp_path):
+def test_document_nodes_and_unattributable_nodes_are_never_flagged(tmp_path):
     src = tmp_path / "mod.py"
     src.write_text(_SOURCE, encoding="utf-8")
+    other = tmp_path / "other.md"
+    other.write_text("# other\n", encoding="utf-8")
     nodes = [
         {"id": "a", "label": "Nonexistent Heading", "file_type": "document", "source_file": "mod.py"},
-        {"id": "b", "label": "orphan_symbol()", "file_type": "code"},  # no source_file
+        # No source_file, and two dispatched files make attribution ambiguous.
+        {"id": "b", "label": "orphan_symbol()", "file_type": "code"},
     ]
-    out = _by_label(_run([src], nodes, tmp_path))
+    out = _by_label(_run([src, other], nodes, tmp_path))
     assert "verification" not in out["Nonexistent Heading"]
     assert "verification" not in out["orphan_symbol()"]
 
 
-def test_node_attributed_to_undispatched_file_is_left_to_out_of_scope(tmp_path):
+def test_sourceless_node_is_attributed_then_checked_when_the_dispatch_is_unambiguous(tmp_path):
+    src = tmp_path / "mod.py"
+    src.write_text(_SOURCE, encoding="utf-8")
+    nodes = [
+        {"id": "a", "label": "real_function()", "file_type": "code"},
+        {"id": "b", "label": "orphan_symbol()", "file_type": "code"},
+    ]
+    out = _by_label(_run([src], nodes, tmp_path))
+    # The only dispatched file is the observer: attribution is deterministic...
+    assert out["orphan_symbol()"]["source_file"] == "mod.py"
+    # ...so the evidence check applies: present symbol verified, absent flagged.
+    assert "verification" not in out["real_function()"]
+    assert out["orphan_symbol()"]["verification"] == "unverified"
+
+
+def test_node_attributed_to_undispatched_file_is_reattributed_to_the_observer(tmp_path):
     src = tmp_path / "mod.py"
     src.write_text(_SOURCE, encoding="utf-8")
     # other.py exists on disk but is NOT dispatched in this call.
     (tmp_path / "other.py").write_text("def elsewhere():\n    pass\n", encoding="utf-8")
     nodes = [
         {"id": "a", "label": "ghost_func()", "file_type": "code", "source_file": "other.py"},
+        {"id": "b", "label": "real_function()", "file_type": "code", "source_file": "other.py"},
     ]
     out = _by_label(_run([src], nodes, tmp_path))
-    # Not in the dispatched set -> #1895's domain, not evidence-binding's.
-    assert "verification" not in out["ghost_func()"]
+    # The observation was made in mod.py; the reference target is kept as data.
+    assert out["ghost_func()"]["source_file"] == "mod.py"
+    assert out["ghost_func()"]["referenced_file"] == "other.py"
+    assert out["ghost_func()"]["metadata"]["graphify_reference_stub"] is True
+    # Now checkable against the observer: absent -> flagged, present -> verified.
+    assert out["ghost_func()"]["verification"] == "unverified"
+    assert "verification" not in out["real_function()"]
 
 
 def test_uncheckable_short_label_is_not_flagged(tmp_path):
