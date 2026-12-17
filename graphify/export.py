@@ -1689,6 +1689,36 @@ def _layout_graph_for_svg(G: nx.Graph) -> nx.Graph:
     return safe
 
 
+# Above this many nodes the SVG export draws a bounded highest-degree view
+# (reported on stderr) instead of paying an unbounded spring layout.
+_MAX_SVG_NODES = 1500
+
+
+def _svg_bounded_view(G: nx.Graph) -> nx.Graph:
+    """Bound what the SVG export draws, reporting the omission.
+
+    ``spring_layout`` on a 26k-node graph ran for over 14 minutes without
+    producing output before it was killed, and the resulting image would be
+    unreadable anyway: an SVG for a README wants the shape of the architecture,
+    not every symbol. Keep the highest-degree nodes (deterministic tie-break on
+    id) and the edges among them; the interactive HTML export remains the
+    unbounded view. Never silent: the omitted count goes to stderr.
+    """
+    if G.number_of_nodes() <= _MAX_SVG_NODES:
+        return G
+    ranked = sorted(G.nodes(), key=lambda n: (-G.degree(n), str(n)))
+    keep = ranked[:_MAX_SVG_NODES]
+    bounded = G.subgraph(keep).copy()
+    print(
+        f"[graphify] SVG export: graph has {G.number_of_nodes()} nodes; drawing "
+        f"the {len(keep)} highest-degree nodes and the edges among them "
+        f"({G.number_of_nodes() - len(keep)} nodes omitted). Use the interactive "
+        "HTML export for the full graph.",
+        file=sys.stderr,
+    )
+    return bounded
+
+
 def to_svg(
     G: nx.Graph,
     communities: dict[int, list[str]],
@@ -1702,6 +1732,9 @@ def to_svg(
     and any markdown renderer. No JavaScript required.
 
     Node size scales with degree. Community colors match the HTML output.
+    Graphs above ``_MAX_SVG_NODES`` are bounded (highest-degree subgraph) and
+    the omission is reported on stderr, so an unbounded layout cannot hang the
+    export.
     """
     try:
         import matplotlib
@@ -1711,6 +1744,7 @@ def to_svg(
     except ImportError as e:
         raise ImportError("matplotlib not installed. Run: pip install matplotlib") from e
 
+    G = _svg_bounded_view(G)
     node_community = _node_community_map(communities)
 
     fig, ax = plt.subplots(figsize=figsize, facecolor="#1a1a2e")
