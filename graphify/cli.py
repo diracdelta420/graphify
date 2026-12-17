@@ -6202,9 +6202,6 @@ def dispatch_command(cmd: str) -> None:
             "output_tokens": ast_result.get("output_tokens", 0) + sem_result.get("output_tokens", 0),
             "extracted_sources": list(ast_result.get("extracted_sources", [])),
             "failed_sources": list(ast_result.get("failed_sources", [])),
-            # Incomplete semantic sources: build_merge/merge_raw_extraction keep
-            # their previous valid contribution instead of replacing it (G10).
-            "_partial_files": sorted(_partial_semantic_files),
         }
 
         graph_json_path = graphify_out / "graph.json"
@@ -6442,7 +6439,10 @@ def dispatch_command(cmd: str) -> None:
                         _raw_prune_sources.append(_src)
                 try:
                     merged = _merge_raw_extraction(
-                        merged,
+                        # Incomplete semantic sources ride the chunk so the
+                        # merge keeps their previous contribution (G10); the
+                        # key is run-only and never reaches graph.json.
+                        {**merged, "_partial_files": sorted(_partial_semantic_files)},
                         graph_path=existing_graph_path,
                         prune_sources=_raw_prune_sources or None,
                         root=target,
@@ -6642,7 +6642,7 @@ def dispatch_command(cmd: str) -> None:
                     _prune_sources.append(_src)
             try:
                 G = _build_merge(
-                    [merged],
+                    [{**merged, "_partial_files": sorted(_partial_semantic_files)}],
                     graph_path=existing_graph_path,
                     prune_sources=_prune_sources or None,
                     dedup=not no_dedup,
