@@ -962,6 +962,42 @@ def _zero_node_stamped_code_sources(
     return healed
 
 
+def _ast_cache_misses(
+    files: "list[str] | set[str]",
+    root: Path,
+    cache_root: Path,
+) -> list[str]:
+    """Unchanged code files the current extractor cannot serve from cache.
+
+    The AST cache is namespaced by extractor version + AST schema + grammar
+    fingerprint, so a Graphify upgrade misses every entry written by the old
+    one. ``manifest.json`` only tracks content hashes and keeps reporting those
+    files as unchanged, which used to leave the stale extraction in the graph
+    forever on ``extract`` (``watch``/``update`` have the build-state epoch gate,
+    #4740). A miss here means the file must be re-extracted.
+
+    JS/TS files in ``_JS_CACHE_BYPASS_SUFFIXES`` are never cached, so probing
+    them would re-queue them on every run; they are skipped, exactly as the
+    extraction worker bypasses their cache. ``cache_salt`` mirrors the worker's
+    key for project-declared language remaps (#2961).
+    """
+    from graphify.cache import load_cached
+    from graphify.extract import _JS_CACHE_BYPASS_SUFFIXES
+    from graphify.rcfile import cache_salt, effective_suffix
+
+    misses: list[str] = []
+    for value in files:
+        path = Path(value)
+        try:
+            if effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES:
+                continue
+            if load_cached(path, root, cache_root=cache_root, salt=cache_salt(path)) is None:
+                misses.append(value)
+        except Exception:  # noqa: BLE001 - a probe failure must not abort the run
+            continue
+    return misses
+
+
 def _zero_node_stamped_semantic_sources(
     graph_path: Path,
     data: dict | None,
@@ -5059,6 +5095,23 @@ def dispatch_command(cmd: str) -> None:
                     f"(prior failed extraction, #2543)"
                 )
                 code_files.extend(Path(p) for p in _healed_sources)
+            # Extractor-epoch heal: the manifest says "unchanged" but the AST
+            # cache has no entry for the CURRENT extractor version/schema/
+            # grammar (an upgrade invalidated it). Skipping those files kept
+            # the old extraction in the graph forever; re-queue them so the
+            # new extractor output replaces it.
+            _stale_ast_sources = _ast_cache_misses(
+                detection.get("unchanged_files", {}).get("code", []),
+                target,
+                out_root,
+            )
+            if _stale_ast_sources:
+                print(
+                    f"[graphify extract] re-queuing {len(_stale_ast_sources)} "
+                    f"unchanged code file(s) with no AST cache entry for this "
+                    f"extractor version (prior extraction is stale)"
+                )
+                code_files.extend(Path(p) for p in _stale_ast_sources)
             # #2927 heal: manifests poisoned BEFORE zero-node semantic cache rejection
             # existed carry live hashes for semantic files (doc/paper/image) whose
             # extraction produced zero nodes and zero hyperedges (e.g. edge-only).
