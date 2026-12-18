@@ -351,3 +351,79 @@ provided, the consolidation is a fast-forward: ``git push origin v8``.
   files are re-queued from AST cache misses (F12); a source with a *valid* old
   cache entry under the current schema is still skipped by design (incremental
   contract).
+
+
+## Overnight development branch (`reliability/g05-g16`)
+
+Based on `v8` @ `21217f91`. Work is committed incrementally on the development
+branch; the default branch is not merged unattended.
+
+| ID | Status | Tests | Summary |
+|---|---|---|---|
+| G05 | GREEN | `test_semantic_schema_completion.py`, `test_llm_backends.py` | Compact native schema (no null boilerplate, no model-generated token counts) + deterministic completion at the extraction boundary |
+| G06 | GREEN | `test_run_budgets.py`, `test_json_mode_and_budgets.py` | Request/token/retry-token/duration campaign budgets, max input tokens, context safety margin; all recorded in the receipt |
+| G07 | GREEN | `test_dense_document_planning.py`, `test_adaptive_chunk_planning.py` | Output-density pre-splitting at heading/paragraph boundaries + output-aware packing |
+| G08 | GREEN | `test_llm_json_repair.py`, `test_hollow_fingerprint_retry.py` | Complete-but-sloppy JSON repaired; truncated output left to adaptive retry; identical hollow retries stopped |
+| G11 | GREEN | `test_intent_retrieval.py`, `test_retrieval_benchmark.py`, `scripts/retrieval_benchmark.py` | Relational intent promotion + fixed self-corpus benchmark (recall/precision/MRR/token overhead) |
+| G12 | GREEN | `test_architecture_hubs.py`, `test_community_summaries.py` | Role-separated hubs + deterministic community summaries (`graphify communities`) |
+| G16 | INVESTIGATING | `test_security_hardening.py`, `test_diagnose_provenance.py` | Injection defanging, symlink containment, malformed records, oversized responses, non-execution of model paths; provenance audit command |
+
+### New fixes
+
+- **F23 compact native schema (G05)** - the native prompt asks for the same
+  verbose shape as before; models echoed nulls and token counts Graphify
+  measures itself. Optional fields are now explicitly omittable and completed
+  deterministically after parsing.
+- **F24 campaign budgets (G06/G08)** - `GRAPHIFY_MAX_REQUESTS`,
+  `GRAPHIFY_MAX_TOKENS`, `GRAPHIFY_MAX_RETRY_TOKENS`, `GRAPHIFY_MAX_DURATION`
+  bound one shared, thread-safe run budget. Exhaustion never raises: remaining
+  files are marked partial and stay unstamped. `GRAPHIFY_MAX_INPUT_TOKENS`
+  clamps packing and `GRAPHIFY_CONTEXT_SAFETY_MARGIN` sizes `num_ctx`.
+- **F25 JSON repair (G08)** - trailing commas, empty array slots and doubled
+  commas are repaired in a bounded loop; a truncated response is deliberately
+  not repaired.
+- **F26 dense-document planning (G07)** - documents whose estimated output
+  exceeds the completion budget are pre-split at heading/paragraph boundaries
+  before packing (bounded passes, 2000-char floor, full slice coverage).
+- **F27 relational intent (G11)** - "what calls X" / "what does X call" /
+  "which tests exercise X" promote the corresponding call/test neighbours of
+  the best subject node, ranked by edge multiplicity and capped.
+- **F28 self-corpus retrieval benchmark (G11/AC18)** - `scripts/
+  retrieval_benchmark.py` reports recall@K, precision@K, MRR and token
+  overhead. Measured on the self graph (26,726 nodes, K=10):
+
+  | Metric | Before intent promotion | After |
+  |---|---:|---:|
+  | mean recall@10 | 0.650 | 0.950 |
+  | mean precision@10 | 0.130 | 0.240 |
+  | MRR | 0.464 | 0.831 |
+  | mean answer tokens | 1,614 | 1,613 |
+  | mean token overhead | 590 | 126 |
+
+  Token overhead is the answer-token count divided by a minimal citation cost
+  of the relevant nodes; it is a relative verbosity measure, not a budget.
+- **F29 community summaries (G12)** - deterministic per-community size,
+  internal/crossing edges, dominant directories and hub members, exposed as
+  `graphify communities`.
+- **F30 provenance audit (G03/G16)** - `graphify diagnose provenance` reports
+  hard problems (duplicate ids, absolute paths, dangling endpoints) separately
+  from warnings (isolated source-less placeholders) and informational external
+  stubs; `--strict` gates on warnings. Self graph: 0 hard problems, 2 warnings,
+  1,112 connected source-less external stubs.
+
+### Cache / identity / publication verification
+
+Targeted suites re-run green (222 passed, 3 skipped): cache retention,
+semantic cache scoping, partial cache, incremental invalidation and the
+extractor-epoch re-queue, ID collisions, shrink guards, lost saved semantic
+nodes, unverified semantic shrink, incomplete-build guard, dedup shrink refusal,
+atomic writes and partial retention.
+
+### Push status
+
+The owner reports GitHub authentication resolved, but this environment still
+has no working credential: `origin` is `git@github.com:...` with no authorised
+SSH key (`Permission denied (publickey)`), and the HTTPS credential store holds
+only gitea credentials. No force-push, remote switch or credential hunt was
+attempted. The development branch is durable locally; `git push -u origin
+reliability/g05-g16` completes publication once a key/token is present.
