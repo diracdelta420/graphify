@@ -891,6 +891,7 @@ def _run_cli() -> None:
         print("    --max-chars N           cap on printed characters (default 8000)")
         print("    --graph <path>          path to graph.json (default graphify-out/graph.json)")
         print("  diagnose provenance     audit duplicate ids, missing/absolute sources, dangling endpoints")
+        print("    --strict                also fail on isolated source-less placeholder nodes")
         print("  diagnose multigraph    report same-endpoint edge collapse risk in graph.json")
         print("    --graph <path>          path to graph/extraction JSON")
         print("                            (default graphify-out/graph.json)")
