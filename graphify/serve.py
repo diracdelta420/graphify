@@ -1075,6 +1075,131 @@ def _entry_point_priority(G: nx.Graph, terms: list[str]) -> dict[str, float]:
     return priority
 
 
+# Relational intent: the question asks about the graph around a subject
+# ("what calls X", "what does X call", "which tests exercise X"). Seeding only
+# on the subject leaves the requested neighbours out of the top-K, so the
+# corresponding structural relation is promoted explicitly.
+_CALL_RELATIONS = frozenset({"calls", "indirect_call", "instantiates"})
+_CALLER_INTENT = frozenset({"callers", "caller", "invokes", "invoked"})
+_CALLEE_INTENT = frozenset({"callees", "callee", "called"})
+_TEST_INTENT = frozenset({"test", "tests", "tested", "exercise", "exercises", "covers"})
+_INTENT_BONUS = 12_000.0
+
+
+def _call_adjacency(G: nx.Graph) -> tuple[dict[str, dict], dict[str, dict]]:
+    """(out, in) call neighbours with edge multiplicity; undirected counts both."""
+    from collections import Counter
+
+    out: dict[str, Counter] = {}
+    incoming: dict[str, Counter] = {}
+    directed = G.is_directed()
+    for u, v, data in G.edges(data=True):
+        if str(data.get("relation") or "") not in _CALL_RELATIONS:
+            continue
+        out.setdefault(u, Counter())[v] += 1
+        incoming.setdefault(v, Counter())[u] += 1
+        if not directed:
+            out.setdefault(v, Counter())[u] += 1
+            incoming.setdefault(u, Counter())[v] += 1
+    return out, incoming
+
+
+def _strongest(
+    adjacency: dict[str, dict], subject: str, degree: dict, limit: int = 5,
+) -> list[str]:
+    """Neighbours ordered by edge multiplicity, then degree, then id.
+
+    Multiplicity is the evidence strength: the callee a function calls from
+    ten sites is a better answer than one incidental call, and the test file
+    that exercises a symbol repeatedly beats a passing mention. The cap keeps
+    a hub subject from promoting hundreds of equally-ranked nodes.
+    """
+    counts = adjacency.get(subject) or {}
+    return [
+        nid for nid, _count in sorted(
+            counts.items(), key=lambda kv: (-kv[1], -degree.get(kv[0], 0), str(kv[0])),
+        )[:limit]
+    ]
+
+
+def _is_test_source(source: str) -> bool:
+    parts = {p.lower() for p in str(source or "").replace("\\", "/").split("/")}
+    name = str(source or "").replace("\\", "/").rsplit("/", 1)[-1]
+    return "test" in parts or "tests" in parts or name.startswith("test_")
+
+
+def _subject_nodes(G: nx.Graph, terms: list[str], intent_words: set[str]) -> list[str]:
+    """Best graph nodes a relational question is about, by label match then degree."""
+    fields = _node_fields(G)
+    degree = dict(G.degree())
+    scores: dict[str, float] = {}
+    subject_terms = [t for t in terms if t not in intent_words]
+    for nid, f in fields.items():
+        for term in subject_terms:
+            if f.bare_label == term:
+                scores[nid] = scores.get(nid, 0.0) + 2.0
+            elif f.bare_label.startswith(term):
+                scores[nid] = scores.get(nid, 0.0) + 1.0
+            elif term in f.nid_lower:
+                scores[nid] = scores.get(nid, 0.0) + 0.5
+    return sorted(scores, key=lambda n: (-scores[n], -degree.get(n, 0), str(n)))[:3]
+
+
+def _intent_priority(G: nx.Graph, terms: list[str], question: str) -> dict[str, float]:
+    """Bonus for the neighbours a relational question explicitly asks about."""
+    words = {tok for t in terms for tok in _search_tokens(t)}
+    lowered = question.lower()
+    wants_callers = bool(words & _CALLER_INTENT) or bool(
+        re.search(r"\b(who|what)\s+calls\b|\bcallers?\b|\binvokes?\b", lowered)
+    )
+    wants_callees = bool(words & _CALLEE_INTENT) or bool(
+        re.search(r"\bwhat\s+does\b.*\bcall\b|\bcallees?\b|\bcalls\s+of\b", lowered)
+    )
+    wants_tests = bool(words & _TEST_INTENT)
+    if not (wants_callers or wants_callees or wants_tests):
+        return {}
+    intent_words = set(_CALLER_INTENT) | set(_CALLEE_INTENT) | set(_TEST_INTENT)
+    # One subject: the relational answer belongs to the node the question
+    # names, and extra subjects would promote unrelated neighbourhoods.
+    subjects = _subject_nodes(G, terms, intent_words)[:1]
+    if not subjects:
+        return {}
+    priority: dict[str, float] = {}
+    degree = dict(G.degree())
+    out_adj, in_adj = _call_adjacency(G)
+    for subject in subjects:
+        neighbours: set[str] = set()
+        if wants_callers:
+            neighbours |= set(_strongest(in_adj, subject, degree))
+        if wants_callees:
+            neighbours |= set(_strongest(out_adj, subject, degree))
+        if wants_tests:
+            # Aggregate by test FILE: a file that exercises the subject from
+            # many test functions is the useful answer, and individual
+            # functions would fill the ranking arbitrarily.
+            per_file: dict[str, int] = {}
+            for adjacency in (out_adj, in_adj):
+                for nid, count in (adjacency.get(subject) or {}).items():
+                    source = str(G.nodes[nid].get("source_file") or "")
+                    if _is_test_source(source):
+                        per_file[source] = per_file.get(source, 0) + count
+            members_by_file: dict[str, list[str]] = {}
+            for nid, data in G.nodes(data=True):
+                source = str(data.get("source_file") or "")
+                if source in per_file:
+                    members_by_file.setdefault(source, []).append(nid)
+            for source, _count in sorted(per_file.items(), key=lambda kv: (-kv[1], kv[0]))[:2]:
+                members = sorted(
+                    members_by_file.get(source, []),
+                    key=lambda nid: (-degree.get(nid, 0), str(nid)),
+                )
+                neighbours.update(members[:2])
+        for nid in neighbours:
+            if nid != subject:
+                priority[nid] = priority.get(nid, 0.0) + _INTENT_BONUS
+    return priority
+
+
 def _score_nodes(G: nx.Graph, terms: list[str]) -> list[tuple[float, str]]:
     """Combined query scorer returning the existing ranked `(score, node_id)` list.
 
@@ -2231,6 +2356,9 @@ def _query_graph_text(
     # — one combined + one per query token — re-walking the whole graph each
     # time; on a 100k-node, three-term benchmark ~71% of scoring time was
     # spent in those redundant per-term passes.
+    _priority: dict[str, float] = dict(_entry_point_priority(G, terms))
+    for _nid, _bonus in _intent_priority(G, terms, question).items():
+        _priority[_nid] = _priority.get(_nid, 0.0) + _bonus
     qs = _score_query(
         G,
         terms,
@@ -2242,7 +2370,7 @@ def _query_graph_text(
                 {tok for tok in _search_tokens(question)} & _QUERY_WHY_WORDS
             ),
         ),
-        priority_ids=_entry_point_priority(G, terms),
+        priority_ids=_priority,
     )
     # Relational-intent verbs ("calls", "uses", ...) describe the relation the
     # question asks about, not a symbol to seed from; drop them from the
