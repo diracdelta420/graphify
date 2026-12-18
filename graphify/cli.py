@@ -2919,6 +2919,71 @@ def dispatch_command(cmd: str) -> None:
             print("God nodes (most connected):")
             for rank, n in enumerate(gods, 1):
                 print(f"  {rank}. {_sanitize_label(str(n['label']))} - {n['degree']} edges")
+    elif cmd in ("communities", "community-summary", "community_summary"):
+        # Deterministic community summaries from a clustered graph (G12): no
+        # model inference, no naming - what each community is made of.
+        from graphify.affected import load_graph
+        from graphify.analyze import summarize_communities as _summarize
+        graph_path = _default_graph_path()
+        top_n = 10
+        as_json = "--json" in sys.argv
+        args = sys.argv[2:]
+        i = 0
+        while i < len(args):
+            if args[i] == "--graph" and i + 1 < len(args):
+                graph_path = args[i + 1]
+                i += 2
+            elif args[i].startswith("--graph="):
+                graph_path = args[i].split("=", 1)[1]
+                i += 1
+            elif args[i] == "--top" and i + 1 < len(args):
+                try:
+                    top_n = int(args[i + 1])
+                except ValueError:
+                    print("error: --top must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                i += 2
+            elif args[i].startswith("--top="):
+                try:
+                    top_n = int(args[i].split("=", 1)[1])
+                except ValueError:
+                    print("error: --top must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                i += 1
+            else:
+                i += 1
+        if top_n < 0:
+            print("error: --top must be >= 0", file=sys.stderr)
+            sys.exit(1)
+        gp = Path(graph_path).resolve()
+        if not gp.exists():
+            print(f"error: graph file not found: {gp}", file=sys.stderr)
+            sys.exit(1)
+        try:
+            G = load_graph(gp)
+        except Exception as exc:
+            print(f"error: could not load graph: {exc}", file=sys.stderr)
+            sys.exit(1)
+        rows = _summarize(G, top_n=top_n)
+        if as_json:
+            print(json.dumps(rows, indent=2))
+        elif not rows:
+            print("No community data in this graph - run `graphify cluster-only .` first.")
+        else:
+            print(f"Communities (top {len(rows)} by size):")
+            for row in rows:
+                print(
+                    f"  #{row['community']} {row['label']} - {row['size']} nodes, "
+                    f"{row['internal_edges']} internal / {row['crossing_edges']} crossing edges"
+                )
+                if row["top_directories"]:
+                    print("    dirs: " + ", ".join(
+                        f"{d['directory']} ({d['nodes']})" for d in row["top_directories"]
+                    ))
+                if row["hub_members"]:
+                    print("    hubs: " + ", ".join(
+                        f"{h['label']} ({h['degree']})" for h in row["hub_members"]
+                    ))
     elif cmd in ("cycles", "import-cycles", "import_cycles"):
         from graphify.affected import load_graph
         from graphify.analyze import find_import_cycles, format_import_cycles_text

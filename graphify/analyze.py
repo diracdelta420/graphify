@@ -204,6 +204,82 @@ def _module_bucket(G: nx.Graph, nid) -> str:
     return parts[0] if len(parts) > 1 else ""
 
 
+def summarize_communities(G: nx.Graph, top_n: int = 10) -> list[dict]:
+    """Deterministic per-community summary from stored community attributes (G12).
+
+    Requires no model inference: it reads the ``community``/``community_name``
+    fields a clustered graph already carries. Each row reports size, internal
+    vs crossing edge counts, the dominant top-level directories and the hub
+    members, so a reader can see what a community IS before asking an LLM to
+    name it.
+    """
+    from collections import Counter
+
+    groups: dict[int, list[str]] = {}
+    names: dict[int, str] = {}
+    for nid, data in G.nodes(data=True):
+        raw_cid = data.get("community")
+        if raw_cid is None:
+            continue
+        try:
+            cid = int(raw_cid)
+        except (TypeError, ValueError):
+            continue
+        groups.setdefault(cid, []).append(nid)
+        name = data.get("community_name")
+        if isinstance(name, str) and name:
+            names.setdefault(cid, name)
+    if not groups:
+        return []
+    internal: Counter = Counter()
+    crossing: Counter = Counter()
+    for u, v in G.edges():
+        cu = G.nodes[u].get("community")
+        cv = G.nodes[v].get("community")
+        if cu is None and cv is None:
+            continue
+        if cu == cv:
+            internal[cu] += 1
+            continue
+        if cu is not None:
+            crossing[cu] += 1
+        if cv is not None:
+            crossing[cv] += 1
+    degree = dict(G.degree())
+    rows: list[dict] = []
+    for cid in sorted(groups, key=lambda c: (-len(groups[c]), c))[:top_n]:
+        members = groups[cid]
+        directories: Counter = Counter()
+        for nid in members:
+            source = str(G.nodes[nid].get("source_file") or "").replace("\\", "/")
+            parts = [part for part in source.split("/") if part]
+            if len(parts) > 1:
+                directories[parts[0]] += 1
+            elif parts:
+                directories["(root)"] += 1
+        hubs = sorted(members, key=lambda n: (-degree.get(n, 0), str(n)))[:5]
+        rows.append({
+            "community": cid,
+            "label": names.get(cid) or f"Community {cid}",
+            "size": len(members),
+            "internal_edges": internal.get(cid, 0),
+            "crossing_edges": crossing.get(cid, 0),
+            "top_directories": [
+                {"directory": directory, "nodes": count}
+                for directory, count in directories.most_common(3)
+            ],
+            "hub_members": [
+                {
+                    "id": nid,
+                    "label": str(G.nodes[nid].get("label") or nid),
+                    "degree": degree.get(nid, 0),
+                }
+                for nid in hubs
+            ],
+        })
+    return rows
+
+
 def architecture_hubs(G: nx.Graph, top_n: int = 10) -> dict:
     """Separate hub analyses per architectural role (G12).
 
