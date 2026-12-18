@@ -499,8 +499,10 @@ def _collision_rank(node: dict, root: Path | None = None,
     (``_slice_references``), so a bare ``protocol`` inside docs/protocol.md cannot
     outrank the real top-level protocol.md on label length.
     """
-    label = node.get("label") or ""
-    rank_path = _rank_path(node.get("source_file") or "", root)
+    # A model can emit a non-string label (int/None/list); ranking must compare
+    # text, not crash on len().
+    label = str(node.get("label") or "")
+    rank_path = _rank_path(str(node.get("source_file") or ""), root)
     key = (node.get("id"), rank_path)
     return (
         not _defines_id(node) or key in mentions,
