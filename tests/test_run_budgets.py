@@ -148,3 +148,26 @@ def test_budget_exhausted_direct_call_marks_every_file_partial(tmp_path):
 
     assert result["_budget_exhausted"] == "request budget exhausted (0)"
     assert sorted(Path(p).name for p in result["_partial_files"]) == ["a.md", "b.md"]
+
+
+def test_retry_classifications_are_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm, "_HOLLOW_BACKOFF_S", (0.0, 0.0))
+    files = [tmp_path / "f.md"]
+    files[0].write_text("hello", encoding="utf-8")
+    calls = {"n": 0}
+
+    def fake_extract(chunk, *_, **__):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"nodes": [], "edges": [], "hyperedges": [],
+                    "input_tokens": 10, "output_tokens": 0,
+                    "model": "m", "finish_reason": "hollow"}
+        return _result()
+
+    with patch("graphify.llm.extract_files_direct", side_effect=fake_extract):
+        result = llm._extract_with_adaptive_retry(
+            files, backend="ollama", api_key="ollama", model="m",
+            root=tmp_path, max_depth=3,
+        )
+
+    assert result["_retry_classifications"]["hollow_retry"] == 1

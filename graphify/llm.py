@@ -3230,7 +3230,7 @@ def _strip_partial_markers(result: dict) -> None:
                 item.pop("_partial", None)
 
 
-def _extract_with_adaptive_retry(
+def _extract_with_adaptive_retry_impl(
     chunk: list[Path],
     backend: str,
     api_key: str | None,
@@ -3241,6 +3241,7 @@ def _extract_with_adaptive_retry(
     *,
     deep_mode: bool = False,
     budget: "_RunBudget | None" = None,
+    _stats: dict | None = None,
 ) -> dict:
     """Extract a chunk; if the response is truncated (`finish_reason="length"`),
     the API rejects the prompt as too large for the model's context window, or
@@ -3284,14 +3285,19 @@ def _extract_with_adaptive_retry(
     non-splittable file (e.g. one huge code file) can't be made smaller than
     itself, so we return what we got and warn.
     """
+    _stats = _stats if _stats is not None else {}
+
+    def _count(kind: str) -> None:
+        _stats[kind] = _stats.get(kind, 0) + 1
+
     def _merge_two(left_units, right_units) -> dict:
-        left = _extract_with_adaptive_retry(
+        left = _extract_with_adaptive_retry_impl(
             left_units, backend, api_key, model, root, max_depth, _depth + 1,
-            deep_mode=deep_mode, budget=budget,
+            deep_mode=deep_mode, budget=budget, _stats=_stats,
         )
-        right = _extract_with_adaptive_retry(
+        right = _extract_with_adaptive_retry_impl(
             right_units, backend, api_key, model, root, max_depth, _depth + 1,
-            deep_mode=deep_mode, budget=budget,
+            deep_mode=deep_mode, budget=budget, _stats=_stats,
         )
         return {
             "nodes": left.get("nodes", []) + right.get("nodes", []),
@@ -3319,6 +3325,7 @@ def _extract_with_adaptive_retry(
         return None
 
     if budget is not None and (reason := budget.check()):
+        _count("budget_exhausted")
         print(
             f"[graphify] semantic budget exhausted before dispatching "
             f"{len(chunk)} file(s): {reason}",
@@ -3348,11 +3355,13 @@ def _extract_with_adaptive_retry(
             if result.get("finish_reason") != "hollow":
                 break
             if budget is not None and (reason := budget.check()):
+                _count("budget_exhausted")
                 print(
                     f"[graphify] not retrying the hollow chunk: {reason}",
                     file=sys.stderr,
                 )
                 break
+            _count("hollow_retry")
             _previous_fp = result.get("_hollow_fingerprint")
             print(
                 f"[graphify] retrying the same chunk of {len(chunk)} in {_delay:g}s "
@@ -3374,6 +3383,7 @@ def _extract_with_adaptive_retry(
                 and _previous_fp
                 and result.get("_hollow_fingerprint") == _previous_fp
             ):
+                _count("hollow_identical")
                 print(
                     "[graphify] the retry returned an identical hollow response "
                     f"(fingerprint {str(_previous_fp)[:12]}); not retrying again",
@@ -3384,6 +3394,7 @@ def _extract_with_adaptive_retry(
         is_timeout = _looks_like_timeout(exc)
         if not (_looks_like_context_exceeded(exc) or is_timeout):
             raise
+        _count("timeout" if is_timeout else "context_overflow")
         reason = "timed out" if is_timeout else "exceeded context"
         if len(chunk) <= 1:
             halves = _split_lone_slice()
@@ -3394,6 +3405,7 @@ def _extract_with_adaptive_retry(
                     file=sys.stderr,
                 )
                 return _merge_two([halves[0]], [halves[1]])
+            _count("unsplittable")
             fail_desc = "timed out" if is_timeout else "exceeds model context"
             print(
                 f"[graphify] single-file chunk {unit_path(chunk[0])} {fail_desc} "
@@ -3405,6 +3417,7 @@ def _extract_with_adaptive_retry(
             return {"nodes": [], "edges": [], "hyperedges": [], "input_tokens": 0, "output_tokens": 0,
                     "model": model, "finish_reason": "stop", "_partial_files": _chunk_partial_files(chunk)}
         if _depth >= max_depth:
+            _count("depth_exhausted")
             persist_desc = "still times out" if is_timeout else "still overflows context"
             print(
                 f"[graphify] chunk of {len(chunk)} {persist_desc} at "
@@ -3419,13 +3432,13 @@ def _extract_with_adaptive_retry(
             file=sys.stderr,
         )
         mid = len(chunk) // 2
-        left = _extract_with_adaptive_retry(
+        left = _extract_with_adaptive_retry_impl(
             chunk[:mid], backend, api_key, model, root, max_depth, _depth + 1,
-            deep_mode=deep_mode, budget=budget,
+            deep_mode=deep_mode, budget=budget, _stats=_stats,
         )
-        right = _extract_with_adaptive_retry(
+        right = _extract_with_adaptive_retry_impl(
             chunk[mid:], backend, api_key, model, root, max_depth, _depth + 1,
-            deep_mode=deep_mode, budget=budget,
+            deep_mode=deep_mode, budget=budget, _stats=_stats,
         )
         return {
             "nodes": left.get("nodes", []) + right.get("nodes", []),
@@ -3439,6 +3452,7 @@ def _extract_with_adaptive_retry(
         }
 
     if result.get("finish_reason") == "hollow":
+        _count("hollow_give_up")
         # Still hollow after every retry. Fail the chunk loudly rather than
         # bisecting into a fan-out that cannot converge (#2880): the files are
         # marked partial so the next run re-dispatches them, and they are not
@@ -3471,6 +3485,7 @@ def _extract_with_adaptive_retry(
                 file=sys.stderr,
             )
             return _merge_two([halves[0]], [halves[1]])
+        _count("truncated_unsplittable")
         print(
             f"[graphify] single-file chunk {unit_path(chunk[0])} truncated at "
             f"max_completion_tokens — partial result kept (not cached as complete)",
@@ -3487,6 +3502,7 @@ def _extract_with_adaptive_retry(
         return result
 
     if _depth >= max_depth:
+        _count("depth_exhausted")
         print(
             f"[graphify] chunk of {len(chunk)} still truncated at recursion "
             f"depth {_depth} (max {max_depth}) — partial result kept (not cached as complete)",
@@ -3502,6 +3518,7 @@ def _extract_with_adaptive_retry(
         )
         return result
 
+    _count("truncation_bisect")
     print(
         f"[graphify] chunk of {len(chunk)} truncated at depth {_depth}, "
         f"splitting into halves of {len(chunk) // 2} and "
@@ -3509,10 +3526,10 @@ def _extract_with_adaptive_retry(
         file=sys.stderr,
     )
     mid = len(chunk) // 2
-    left = _extract_with_adaptive_retry(
+    left = _extract_with_adaptive_retry_impl(
         chunk[:mid], backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
     )
-    right = _extract_with_adaptive_retry(
+    right = _extract_with_adaptive_retry_impl(
         chunk[mid:], backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
     )
 
@@ -3529,6 +3546,35 @@ def _extract_with_adaptive_retry(
         "finish_reason": "stop",
         "_partial_files": _merged_partial_files(left, right),
     }
+
+
+def _extract_with_adaptive_retry(
+    chunk: list[Path],
+    backend: str,
+    api_key: str | None,
+    model: str | None,
+    root: Path,
+    max_depth: int,
+    _depth: int = 0,
+    *,
+    deep_mode: bool = False,
+    budget: "_RunBudget | None" = None,
+) -> dict:
+    """Extract a chunk with failure-specific bounded recovery.
+
+    Thin wrapper over :func:`_extract_with_adaptive_retry_impl` that collects
+    the retry classifications (truncation bisect, context overflow, timeout,
+    hollow retry, identical hollow, budget stop, give-up) so the run receipt
+    can report WHY a chunk cost what it did (G08/G14).
+    """
+    stats: dict = {}
+    result = _extract_with_adaptive_retry_impl(
+        chunk, backend, api_key, model, root, max_depth, _depth,
+        deep_mode=deep_mode, budget=budget, _stats=stats,
+    )
+    if stats:
+        result = {**result, "_retry_classifications": dict(stats)}
+    return result
 
 
 def extract_corpus_parallel(
@@ -4055,6 +4101,11 @@ def _merge_into(merged: dict, result: dict) -> None:
         merged["_partial_files"] = sorted(
             set(merged.get("_partial_files", []) or []) | set(incoming)
         )
+    retries = result.get("_retry_classifications")
+    if isinstance(retries, dict) and retries:
+        current = merged.setdefault("_retry_classifications", {})
+        for kind, count in retries.items():
+            current[kind] = current.get(kind, 0) + int(count)
 
 
 def _call_llm(

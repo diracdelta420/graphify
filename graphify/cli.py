@@ -1303,6 +1303,7 @@ def _emit_extract_receipt(
                 ),
             },
             artifacts=dict(artifacts),
+            retry_classifications=stats.get("retry_classifications") or {},
             details={"budget_usage": _budget_snapshot} if _budget_snapshot else None,
             limitations=[
                 "inference_seconds unavailable: the backend does not expose "
@@ -6251,6 +6252,7 @@ def dispatch_command(cmd: str) -> None:
                     chunks_planned=_chunk_stats.get("total"),
                     chunks_executed=_chunk_stats.get("succeeded"),
                     budget=fresh.get("_budget"),
+                    retry_classifications=fresh.get("_retry_classifications") or {},
                 )
                 try:
                     _save_semantic_cache(
