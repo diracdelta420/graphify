@@ -28,10 +28,13 @@ polluting the repository.
 
 | Run | Command | Result |
 |---|---|---|
-| Non-serial suite | `pytest -n auto -m "not serial"` | green, see logs above |
-| Serial suite | `pytest -m serial` | `293 passed, 3 skipped` (74 s, `.work/logs/pytest.serial.log`) |
+| Non-serial suite (final, 2 workers) | `pytest -n 2 -m "not serial"` | `13422 passed, 121 skipped, 5 xfailed` at code revision `183c8e0e` (`.work/logs/pytest.gate-final2-nonserial.log`) |
+| Serial suite (final) | `pytest -m serial` | `293 passed, 3 skipped` at the same revision (`.work/logs/pytest.gate-final-serial.log`) |
 | Skips | `pytest -rsx` | 121 skips, all environmental/optional (below) |
 | Xfails | `pytest -rsx` | 5 documented known limitations (below) |
+
+The final gates were run on the exact code revision; later commits are
+documentation-only.
 
 ### Skips (121)
 
