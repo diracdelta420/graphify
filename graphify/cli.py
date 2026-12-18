@@ -3526,9 +3526,69 @@ def dispatch_command(cmd: str) -> None:
 
     elif cmd == "diagnose":
         subcmd = sys.argv[2] if len(sys.argv) > 2 else ""
+        if subcmd == "provenance":
+            graph_path = Path(_default_graph_path())
+            json_output = "--json" in sys.argv
+            strict = "--strict" in sys.argv
+            args = sys.argv[3:]
+            i = 0
+            while i < len(args):
+                if args[i] == "--graph" and i + 1 < len(args):
+                    graph_path = Path(args[i + 1]); i += 2
+                elif args[i].startswith("--graph="):
+                    graph_path = Path(args[i].split("=", 1)[1]); i += 1
+                elif args[i] == "--json":
+                    json_output = True; i += 1
+                elif args[i] == "--strict":
+                    strict = True; i += 1
+                else:
+                    print(f"error: unknown diagnose provenance option {args[i]}", file=sys.stderr)
+                    sys.exit(1)
+            if not graph_path.is_file():
+                print(f"error: graph file not found: {graph_path}", file=sys.stderr)
+                sys.exit(1)
+            try:
+                graph_data = json.loads(graph_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(f"error: could not read graph: {exc}", file=sys.stderr)
+                sys.exit(1)
+            from graphify.diagnostics import provenance_report as _provenance
+            report = _provenance(graph_data)
+            if json_output:
+                print(json.dumps(report, indent=2))
+            else:
+                print(f"Provenance report: {graph_path} ({report['nodes']} nodes, {report['edges']} edges)")
+                rows = (
+                    ("duplicate ids", "duplicate_ids"),
+                    ("isolated nodes without source_file", "missing_node_source_file"),
+                    ("connected source-less stubs (external symbols)", "sourceless_linked_nodes"),
+                    ("absolute source paths", "absolute_source_files"),
+                    ("edges without source_file", "missing_edge_source_file"),
+                    ("dangling endpoints", "dangling_edge_endpoints"),
+                    ("unverified nodes", "unverified_nodes"),
+                    ("identity collisions", "identity_collisions"),
+                    ("merged provenance", "merged_provenance_nodes"),
+                )
+                for title, key in rows:
+                    entry = report[key]
+                    count = entry["count"] if isinstance(entry, dict) else 0
+                    print(f"  {title}: {count}")
+                    for example in (entry.get("examples") or [])[:3] if isinstance(entry, dict) else []:
+                        print(f"    e.g. {example}")
+                print(
+                    f"  problems (hard): {report['problems']}, "
+                    f"provenance warnings: {report['warnings']}"
+                )
+                if report["warnings"] and not strict:
+                    print("  (pass --strict to fail on provenance warnings too)")
+            # Exit 1 when the graph is structurally unverifiable; --strict also
+            # fails on isolated source-less placeholders.
+            sys.exit(
+                1 if report["problems"] or (strict and report["warnings"]) else 0
+            )
         if subcmd != "multigraph":
             print(
-                "Usage: graphify diagnose multigraph "
+                "Usage: graphify diagnose <multigraph|provenance> "
                 "[--graph path] [--json] [--max-examples N] "
                 "[--directed] [--undirected] [--extract-path path]",
                 file=sys.stderr,

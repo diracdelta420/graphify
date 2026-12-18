@@ -153,6 +153,93 @@ def scan_producer_suppression_sites(path: str | Path) -> dict[str, Any]:
     }
 
 
+def provenance_report(graph_data: dict, max_examples: int = 20) -> dict:
+    """Provenance and completeness audit of a graph.json payload (G03/G16).
+
+    Read-only: reports duplicate ids, nodes without a source, absolute
+    (non-portable) source paths, edges without a source, dangling endpoints,
+    unverified nodes, re-keyed identity collisions and merged provenance.
+    Lists are bounded to ``max_examples`` with a count, so the report stays
+    machine-readable on a 25k-node graph.
+    """
+    from collections import Counter
+
+    nodes = [n for n in (graph_data.get("nodes") or []) if isinstance(n, dict)]
+    links = graph_data.get("links")
+    if not isinstance(links, list):
+        links = graph_data.get("edges")
+    edges = [e for e in (links or []) if isinstance(e, dict)]
+    ids = [n.get("id") for n in nodes if n.get("id") is not None]
+    id_set = set(ids)
+    counts = Counter(ids)
+
+    def bounded(values: list) -> dict:
+        return {"count": len(values), "examples": values[:max_examples]}
+
+    def source_of(item: dict):
+        return item.get("source_file")
+
+    def is_absolute(value) -> bool:
+        if not isinstance(value, str) or not value:
+            return False
+        text = value.replace("\\", "/")
+        return bool(re.match(r"^(?:[A-Za-z]:/|//|/)", text))
+
+    connected = {e.get("source") for e in edges} | {e.get("target") for e in edges}
+    duplicate_ids = sorted(str(i) for i, n in counts.items() if n > 1)
+    # A source-less node is only a hard provenance problem when nothing connects
+    # it either (a placeholder naming nothing). Connected source-less stubs are
+    # the extractors' external symbols (std:: types, imported classes): kept
+    # visible as an informational bucket, not a false alarm on every build.
+    missing_node_source = [
+        str(n.get("id")) for n in nodes
+        if not source_of(n) and n.get("id") not in connected
+    ]
+    sourceless_linked = [
+        str(n.get("id")) for n in nodes
+        if not source_of(n) and n.get("id") in connected
+    ]
+    absolute_sources = sorted({
+        str(source_of(n)) for n in nodes if is_absolute(source_of(n))
+    })
+    missing_edge_source = [
+        f"{e.get('source')}->{e.get('target')}"
+        for e in edges if not source_of(e)
+    ]
+    dangling = [
+        {"source": e.get("source"), "target": e.get("target")}
+        for e in edges
+        if e.get("source") not in id_set or e.get("target") not in id_set
+    ]
+    unverified = [
+        str(n.get("id")) for n in nodes if n.get("verification") == "unverified"
+    ]
+    identity_collisions = [
+        str(n.get("id")) for n in nodes if n.get("identity_collision_with")
+    ]
+    merged_provenance = [
+        str(n.get("id")) for n in nodes if n.get("merged_sources")
+    ]
+    return {
+        "nodes": len(nodes),
+        "edges": len(edges),
+        "duplicate_ids": bounded(duplicate_ids),
+        "missing_node_source_file": bounded(missing_node_source),
+        "sourceless_linked_nodes": bounded(sourceless_linked),
+        "absolute_source_files": bounded(absolute_sources),
+        "missing_edge_source_file": bounded(missing_edge_source),
+        "dangling_edge_endpoints": bounded(dangling),
+        "unverified_nodes": bounded(unverified),
+        "identity_collisions": bounded(identity_collisions),
+        "merged_provenance_nodes": bounded(merged_provenance),
+        # Hard problems mean the graph is structurally unverifiable. An
+        # isolated source-less placeholder is a provenance gap (warning) that
+        # --strict can gate on, not corruption.
+        "problems": len(duplicate_ids) + len(absolute_sources) + len(dangling),
+        "warnings": len(missing_node_source),
+    }
+
+
 def diagnose_extraction(
     extraction: dict[str, Any],
     *,
