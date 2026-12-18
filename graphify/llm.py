@@ -25,9 +25,11 @@ from graphify.file_slice import (
     bisect_slice,
     expand_oversized_files,
     is_complete_slice_coverage,
+    is_splittable_text,
     make_full_slice,
     read_slice_text,
     unit_path,
+    unit_source_text,
 )
 
 # `_read_files` truncates each file at this many characters before joining into
@@ -2971,6 +2973,71 @@ def _estimate_output_tokens(unit: "Path | FileSlice") -> int:
     return estimate
 
 
+# Floor for density-driven pre-splitting: below this a document is more
+# overhead than extraction, and adaptive bisection owns the rest.
+_MIN_DENSE_SLICE_CHARS = 2000
+_DENSE_PLANNING_PASSES = 3
+
+
+def _plan_dense_documents_once(
+    units: "list[Path | FileSlice]", output_budget: int,
+) -> "list[Path | FileSlice]":
+    """One pass: pre-split units whose estimated output exceeds the budget.
+
+    Slicing reuses the input-size machinery (heading/paragraph boundaries,
+    parent file as source), so provenance is unchanged; the target length is
+    proportional to the overage. A unit that cannot be split further (code,
+    binary, or already below the floor) is returned as-is for adaptive
+    bisection.
+    """
+    out: "list[Path | FileSlice]" = []
+    for unit in units:
+        estimate = _estimate_output_tokens(unit)
+        if estimate <= output_budget:
+            out.append(unit)
+            continue
+        path = unit_path(unit)
+        if not is_splittable_text(path):
+            out.append(unit)
+            continue
+        try:
+            length = (
+                unit.end - unit.start if isinstance(unit, FileSlice)
+                else len(unit_source_text(path))
+            )
+        except OSError:
+            out.append(unit)
+            continue
+        target = max(_MIN_DENSE_SLICE_CHARS, int(length * output_budget / estimate))
+        if target >= length:
+            out.append(unit)
+            continue
+        pieces = expand_oversized_files([unit], target)
+        if len(pieces) <= 1:
+            out.append(unit)
+            continue
+        out.extend(pieces)
+    return out
+
+
+def _plan_dense_documents(
+    units: "list[Path | FileSlice]", output_budget: int,
+) -> "list[Path | FileSlice]":
+    """Bounded density-aware pre-splitting before packing (G07).
+
+    A short but entity-dense document may need more completion capacity than a
+    long repetitive one; splitting it up front avoids a guaranteed truncation
+    (and the bisection fan-out that follows). Bounded passes and a char floor
+    keep the fan-out finite.
+    """
+    for _ in range(_DENSE_PLANNING_PASSES):
+        planned = _plan_dense_documents_once(units, output_budget)
+        if len(planned) == len(units):
+            break
+        units = planned
+    return units
+
+
 def _pack_chunks_by_tokens(
     files: "list[Path | FileSlice]",
     token_budget: int,
@@ -3544,6 +3611,9 @@ def extract_corpus_parallel(
     # before packing, so content past _FILE_CHAR_CAP is extracted instead of
     # silently dropped (#1369). Files at/under the cap pass through unchanged.
     files = expand_oversized_files(files, _FILE_CHAR_CAP)
+    # Then by OUTPUT density: a document that fits the input cap can still be
+    # too entity-dense for one completion (G07).
+    files = _plan_dense_documents(files, _resolve_max_tokens(8192))
     if token_budget is not None:
         chunks = _pack_chunks_by_tokens(files, token_budget=token_budget)
     else:
