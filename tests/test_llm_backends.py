@@ -1646,8 +1646,8 @@ def test_native_extraction_prompt_requests_rationale():
         assert "store as a `rationale` attribute on the relevant node" in prompt
         assert "Do NOT create separate rationale nodes" in prompt
         assert "If the source does not explicitly provide a reason, omit this attribute" in prompt
-        # Verify the node schema example includes rationale: null
-        assert '"rationale":null' in prompt.replace(" ", "").replace("\n", "")
+        # Verify the node schema example includes rationale (optional field)
+        assert '"rationale":' in prompt.replace(" ", "").replace("\n", "")
 
 
 def test_native_extraction_prompt_pins_source_file_to_the_dispatched_file():
