@@ -133,3 +133,18 @@ def test_corpus_budget_is_shared_across_chunks(tmp_path):
     assert snapshot["used"]["requests"] == 2
     assert snapshot["exhausted"] == "token budget exhausted (150)"
     assert merged["_partial_files"], "unsent files must be marked partial"
+
+
+def test_budget_exhausted_direct_call_marks_every_file_partial(tmp_path):
+    files = [tmp_path / "a.md", tmp_path / "b.md"]
+    for f in files:
+        f.write_text("hello", encoding="utf-8")
+    budget = llm._RunBudget(max_requests=0)
+
+    result = llm.extract_files_direct(
+        files, backend="ollama", api_key="ollama", model="m",
+        root=tmp_path, budget=budget,
+    )
+
+    assert result["_budget_exhausted"] == "request budget exhausted (0)"
+    assert sorted(Path(p).name for p in result["_partial_files"]) == ["a.md", "b.md"]

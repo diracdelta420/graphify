@@ -2702,11 +2702,14 @@ def extract_files_direct(
     """
     files = [f if isinstance(f, (Path, FileSlice)) else Path(f) for f in files]
     if budget is not None and (reason := budget.check()):
+        # Every dispatched file is incomplete: none of them was sent. Marking
+        # them partial keeps a checkpoint from saving this empty result as a
+        # complete cache entry.
         return {
             "nodes": [], "edges": [], "hyperedges": [],
             "input_tokens": 0, "output_tokens": 0, "model": model,
             "finish_reason": "budget", "_budget_exhausted": reason,
-            "_partial_files": [],
+            "_partial_files": sorted({str(unit_path(f)) for f in files}),
         }
     if backend is None:
         if backend_disabled_by_env():
