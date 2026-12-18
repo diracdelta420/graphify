@@ -194,3 +194,23 @@ def test_natural_language_retrieval_benchmark(built, capsys):
     # in the top 10, aggregate MRR ~0.71. Raise the floors when it improves.
     assert all(row[2] is not None and row[2] <= 10 for row in rows), rows
     assert mrr >= 0.60, f"retrieval MRR regressed: {mrr:.2f} ({rows})"
+
+
+def test_self_corpus_benchmark_script_reports_all_metrics(built):
+    """The standalone benchmark (used on the self graph) is itself covered."""
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import retrieval_benchmark as rb
+
+    _root, _G, graph_path = built
+    result = rb.run(
+        graph_path,
+        [{"question": "where is authenticate defined", "files": ["pkg/auth.py"]}],
+        5,
+    )
+    assert result["mrr"] > 0
+    assert result["mean_recall_at_k"] == 1.0
+    assert set(result) >= {
+        "mean_precision_at_k", "mean_answer_tokens", "mean_token_overhead",
+    }
