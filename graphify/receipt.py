@@ -74,6 +74,10 @@ def receipt_template() -> dict:
             "context_safety_margin": None,
             "max_retry_depth": None,
             "max_concurrency": None,
+            "max_requests": None,
+            "max_tokens": None,
+            "max_retry_tokens": None,
+            "max_duration_seconds": None,
         },
         "inventory": {
             "total": None,

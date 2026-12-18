@@ -12,6 +12,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -421,6 +422,113 @@ def _resolve_max_input_tokens() -> int | None:
 # the request feature, and assuming it does must cost ONE rejected request, not
 # every chunk of the run.
 _JSON_MODE_REJECTED: set[str] = set()
+
+
+class _RunBudget:
+    """Thread-safe campaign budget for one semantic extraction run.
+
+    Bounds the things an operator actually pays for - inference requests,
+    total tokens, retry-only tokens and wall-clock duration - across all
+    chunks. ``None`` means unlimited. ``check()`` returns the reason once a
+    limit is reached; callers must not start another request after that.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_requests: int | None = None,
+        max_tokens: int | None = None,
+        max_retry_tokens: int | None = None,
+        max_seconds: float | None = None,
+    ) -> None:
+        self.max_requests = max_requests
+        self.max_tokens = max_tokens
+        self.max_retry_tokens = max_retry_tokens
+        self.max_seconds = max_seconds
+        self._lock = threading.Lock()
+        self._started = time.monotonic()
+        self.requests = 0
+        self.tokens = 0
+        self.retry_tokens = 0
+        self.reason: str | None = None
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self._started
+
+    def check(self) -> str | None:
+        """The reason this budget is exhausted, or None."""
+        with self._lock:
+            if self.reason:
+                return self.reason
+            if self.max_requests is not None and self.requests >= self.max_requests:
+                self.reason = f"request budget exhausted ({self.max_requests})"
+            elif self.max_tokens is not None and self.tokens >= self.max_tokens:
+                self.reason = f"token budget exhausted ({self.max_tokens})"
+            elif (
+                self.max_retry_tokens is not None
+                and self.retry_tokens >= self.max_retry_tokens
+            ):
+                self.reason = f"retry token budget exhausted ({self.max_retry_tokens})"
+            elif self.max_seconds is not None and self.elapsed() >= self.max_seconds:
+                self.reason = f"duration budget exhausted ({self.max_seconds:g}s)"
+            return self.reason
+
+    def charge(self, result: dict, *, retry: bool = False) -> str | None:
+        """Account one completed request, then report exhaustion."""
+        used = int(result.get("input_tokens") or 0) + int(result.get("output_tokens") or 0)
+        with self._lock:
+            self.requests += 1
+            self.tokens += used
+            if retry:
+                self.retry_tokens += used
+        return self.check()
+
+    def snapshot(self) -> dict:
+        """JSON-safe state for the run receipt."""
+        return {
+            "limits": {
+                "max_requests": self.max_requests,
+                "max_tokens": self.max_tokens,
+                "max_retry_tokens": self.max_retry_tokens,
+                "max_seconds": self.max_seconds,
+            },
+            "used": {
+                "requests": self.requests,
+                "tokens": self.tokens,
+                "retry_tokens": self.retry_tokens,
+                "seconds": round(self.elapsed(), 3),
+            },
+            "exhausted": self.check(),
+        }
+
+
+def _positive_number_env(name: str, *, integer: bool = True):
+    """Read a positive numeric env var; warn and ignore a bad value."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw) if integer else float(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        print(
+            f"[graphify] {name}={raw!r} is not a positive "
+            f"{'integer' if integer else 'number'}; ignoring it.",
+            file=sys.stderr,
+        )
+        return None
+    return value
+
+
+def _resolve_run_budget() -> _RunBudget:
+    """Campaign budget from the GRAPHIFY_MAX_* environment variables."""
+    return _RunBudget(
+        max_requests=_positive_number_env("GRAPHIFY_MAX_REQUESTS"),
+        max_tokens=_positive_number_env("GRAPHIFY_MAX_TOKENS"),
+        max_retry_tokens=_positive_number_env("GRAPHIFY_MAX_RETRY_TOKENS"),
+        max_seconds=_positive_number_env("GRAPHIFY_MAX_DURATION", integer=False),
+    )
 
 
 def _json_mode_enabled(backend: str) -> bool:
@@ -2548,6 +2656,8 @@ def extract_files_direct(
     root: Path = Path("."),
     *,
     deep_mode: bool = False,
+    budget: "_RunBudget | None" = None,
+    budget_retry: bool = False,
 ) -> dict:
     """Extract semantic nodes/edges from a list of files using the given backend.
 
@@ -2562,6 +2672,13 @@ def extract_files_direct(
     untouched — Path(FileSlice) would raise (#1397/#1399).
     """
     files = [f if isinstance(f, (Path, FileSlice)) else Path(f) for f in files]
+    if budget is not None and (reason := budget.check()):
+        return {
+            "nodes": [], "edges": [], "hyperedges": [],
+            "input_tokens": 0, "output_tokens": 0, "model": model,
+            "finish_reason": "budget", "_budget_exhausted": reason,
+            "_partial_files": [],
+        }
     if backend is None:
         if backend_disabled_by_env():
             raise ValueError(
@@ -2684,6 +2801,10 @@ def extract_files_direct(
                 )
         except Exception as _exc:  # noqa: BLE001 — evidence-binding is advisory
             print(f"[graphify] evidence-binding skipped: {_exc}", file=sys.stderr)
+    if budget is not None:
+        reason = budget.charge(result, retry=budget_retry)
+        if reason:
+            result["_budget_exhausted"] = reason
     return result
 
 
@@ -3022,6 +3143,7 @@ def _extract_with_adaptive_retry(
     _depth: int = 0,
     *,
     deep_mode: bool = False,
+    budget: "_RunBudget | None" = None,
 ) -> dict:
     """Extract a chunk; if the response is truncated (`finish_reason="length"`),
     the API rejects the prompt as too large for the model's context window, or
@@ -3067,10 +3189,12 @@ def _extract_with_adaptive_retry(
     """
     def _merge_two(left_units, right_units) -> dict:
         left = _extract_with_adaptive_retry(
-            left_units, backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
+            left_units, backend, api_key, model, root, max_depth, _depth + 1,
+            deep_mode=deep_mode, budget=budget,
         )
         right = _extract_with_adaptive_retry(
-            right_units, backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
+            right_units, backend, api_key, model, root, max_depth, _depth + 1,
+            deep_mode=deep_mode, budget=budget,
         )
         return {
             "nodes": left.get("nodes", []) + right.get("nodes", []),
@@ -3097,9 +3221,22 @@ def _extract_with_adaptive_retry(
                     return bisect_slice(fs)
         return None
 
+    if budget is not None and (reason := budget.check()):
+        print(
+            f"[graphify] semantic budget exhausted before dispatching "
+            f"{len(chunk)} file(s): {reason}",
+            file=sys.stderr,
+        )
+        return {
+            "nodes": [], "edges": [], "hyperedges": [],
+            "input_tokens": 0, "output_tokens": 0, "model": model,
+            "finish_reason": "stop", "_partial_files": _chunk_partial_files(chunk),
+            "_budget_exhausted": reason,
+        }
     try:
         result = extract_files_direct(
-            chunk, backend=backend, api_key=api_key, model=model, root=root, deep_mode=deep_mode
+            chunk, backend=backend, api_key=api_key, model=model, root=root,
+            deep_mode=deep_mode, budget=budget, budget_retry=_depth > 0,
         )
         # A hollow response is retried as-is, with backoff — see _mark_hollow.
         # Bounded by a fixed number of attempts, so one misbehaving backend
@@ -3113,6 +3250,12 @@ def _extract_with_adaptive_retry(
         for _delay in (_HOLLOW_BACKOFF_S if max_depth > 0 else ()):
             if result.get("finish_reason") != "hollow":
                 break
+            if budget is not None and (reason := budget.check()):
+                print(
+                    f"[graphify] not retrying the hollow chunk: {reason}",
+                    file=sys.stderr,
+                )
+                break
             _previous_fp = result.get("_hollow_fingerprint")
             print(
                 f"[graphify] retrying the same chunk of {len(chunk)} in {_delay:g}s "
@@ -3121,7 +3264,8 @@ def _extract_with_adaptive_retry(
             )
             time.sleep(_delay)
             result = extract_files_direct(
-                chunk, backend=backend, api_key=api_key, model=model, root=root, deep_mode=deep_mode
+                chunk, backend=backend, api_key=api_key, model=model, root=root,
+                deep_mode=deep_mode, budget=budget, budget_retry=True,
             )
             # A byte-identical (or shape-identical) hollow answer proves the
             # failure is persistent, not transient: retrying the same request
@@ -3179,10 +3323,12 @@ def _extract_with_adaptive_retry(
         )
         mid = len(chunk) // 2
         left = _extract_with_adaptive_retry(
-            chunk[:mid], backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
+            chunk[:mid], backend, api_key, model, root, max_depth, _depth + 1,
+            deep_mode=deep_mode, budget=budget,
         )
         right = _extract_with_adaptive_retry(
-            chunk[mid:], backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
+            chunk[mid:], backend, api_key, model, root, max_depth, _depth + 1,
+            deep_mode=deep_mode, budget=budget,
         )
         return {
             "nodes": left.get("nodes", []) + right.get("nodes", []),
@@ -3301,6 +3447,7 @@ def extract_corpus_parallel(
     max_retry_depth: int | None = None,
     deep_mode: bool = False,
     cache_root: "Path | None" = None,
+    budget: "_RunBudget | None" = None,
 ) -> dict:
     """Extract a corpus in chunks, merging results.
 
@@ -3355,6 +3502,16 @@ def extract_corpus_parallel(
     """
     if max_retry_depth is None:
         max_retry_depth = _resolve_max_retry_depth()
+    # Campaign budget: one object shared by every chunk (and every retry inside
+    # them), so retries in one chunk cannot overspend what another needs.
+    budget = budget if budget is not None else _resolve_run_budget()
+    _limits = budget.snapshot()["limits"]
+    if any(value is not None for value in _limits.values()):
+        print(
+            "[graphify] semantic budget: "
+            + ", ".join(f"{k}={v}" for k, v in _limits.items() if v is not None),
+            file=sys.stderr,
+        )
     files = [f if isinstance(f, (Path, FileSlice)) else Path(f) for f in files]
     # Split oversized splittable documents into slices that cover the whole file
     # before packing, so content past _FILE_CHAR_CAP is extracted instead of
@@ -3386,6 +3543,7 @@ def extract_corpus_parallel(
                 root=root,
                 max_depth=max_retry_depth,
                 deep_mode=deep_mode,
+                budget=budget,
             )
             result["elapsed_seconds"] = round(time.time() - t0, 2)
             return idx, result, None
@@ -3548,6 +3706,15 @@ def extract_corpus_parallel(
                 raise
         for idx in sorted(results_by_idx):
             _merge_into(merged, results_by_idx[idx])
+
+    merged["_budget"] = budget.snapshot()
+    if merged["_budget"].get("exhausted"):
+        print(
+            f"[graphify] semantic budget exhausted: {merged['_budget']['exhausted']}. "
+            "Remaining chunks returned without inference; their files are marked "
+            "partial and stay unstamped for the next run.",
+            file=sys.stderr,
+        )
 
     # A failed slice leaves its parent with nodes from the other slices, so the
     # parent looks covered and the caller's final save would write it complete

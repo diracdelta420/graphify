@@ -1217,6 +1217,8 @@ def _emit_extract_receipt(
         planned = stats.get("chunks_planned")
         executed = stats.get("chunks_executed")
         revision = _git_head(cwd=target)
+        _budget_snapshot = stats.get("budget") or {}
+        _budget_limits = _budget_snapshot.get("limits") or {}
         receipt = build_receipt(
             command="extract",
             graphify={"version": _graphify_version(), "git_revision": revision},
@@ -1239,6 +1241,10 @@ def _emit_extract_receipt(
                 "context_safety_margin": _budget("_resolve_context_safety_margin"),
                 "max_retry_depth": _budget("_resolve_max_retry_depth"),
                 "max_concurrency": max_concurrency,
+                "max_requests": _budget_limits.get("max_requests"),
+                "max_tokens": _budget_limits.get("max_tokens"),
+                "max_retry_tokens": _budget_limits.get("max_retry_tokens"),
+                "max_duration_seconds": _budget_limits.get("max_seconds"),
             },
             inventory={
                 "total": len(files),
@@ -1297,6 +1303,7 @@ def _emit_extract_receipt(
                 ),
             },
             artifacts=dict(artifacts),
+            details={"budget_usage": _budget_snapshot} if _budget_snapshot else None,
             limitations=[
                 "inference_seconds unavailable: the backend does not expose "
                 "per-request telemetry on this path",
@@ -6118,6 +6125,7 @@ def dispatch_command(cmd: str) -> None:
                     files_uncovered=len(_omitted_files),
                     chunks_planned=_chunk_stats.get("total"),
                     chunks_executed=_chunk_stats.get("succeeded"),
+                    budget=fresh.get("_budget"),
                 )
                 try:
                     _save_semantic_cache(
