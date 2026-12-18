@@ -1600,6 +1600,31 @@ def _json_fragment_candidates(text: str) -> "Iterator[tuple[str, int, int]]":
             yield blob, start, start + len(blob)
 
 
+def _repaired_json(text: str):
+    """Last-resort repair of a structurally COMPLETE but sloppy JSON object.
+
+    Small models emit trailing commas (``{"a":1,}``), empty array slots
+    (``[,]``) and doubled commas. Repairing those recovers a real answer.
+    A truncated response is deliberately not repaired: its tail is missing,
+    and accepting it would cache partial output as complete - the
+    adaptive-retry layer owns truncation, not the parser.
+    """
+    repaired = text
+    for _ in range(3):  # each fix can expose another (",,]" -> ",]" -> "]")
+        before = repaired
+        repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
+        repaired = re.sub(r"([\[{])\s*,", r"\1", repaired)
+        repaired = re.sub(r",\s*,", ",", repaired)
+        if repaired == before:
+            break
+    if repaired == text:
+        return None
+    try:
+        return json.loads(repaired)
+    except json.JSONDecodeError:
+        return None
+
+
 def _parse_llm_json(raw: str) -> dict:
     """Strip optional markdown fences and parse JSON. Returns empty fragment on failure.
 
@@ -1666,7 +1691,9 @@ def _parse_llm_json(raw: str) -> dict:
         try:
             parsed = json.loads(candidate)
         except json.JSONDecodeError:
-            continue
+            parsed = _repaired_json(candidate)
+            if parsed is None:
+                continue
         if isinstance(parsed, list):
             frags = [
                 item for item in parsed
