@@ -141,8 +141,8 @@ def test_each_extract_run_writes_a_versioned_receipt(monkeypatch, setup):
     run_files = [p for p in receipts.glob("*.json") if p.name != "latest.json"]
     assert len(run_files) == 1
     assert latest["schema"] == "graphify.receipt/v1"
-    assert latest["command"] == "extract"
-    assert latest["graphify"]["version"]
+    assert latest["producer"]["command"] == "extract"
+    assert latest["producer"]["version"]
     assert latest["extraction"]["backend"] == "claude"
     assert latest["inventory"]["total"] == 2
     assert latest["inference"]["input_tokens"] == 100

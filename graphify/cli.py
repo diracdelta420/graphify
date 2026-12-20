@@ -1183,7 +1183,12 @@ def _emit_extract_receipt(
     """
     try:
         from datetime import datetime, timezone
-        from graphify.receipt import build_receipt, corpus_fingerprint, write_receipt
+        from graphify.receipt import (
+            artifact as _artifact,
+            build_receipt,
+            corpus_fingerprint,
+            write_receipt,
+        )
         from graphify.watch import _git_head
         from graphify.export import _graphify_version
 
@@ -1219,9 +1224,37 @@ def _emit_extract_receipt(
         revision = _git_head(cwd=target)
         _budget_snapshot = stats.get("budget") or {}
         _budget_limits = _budget_snapshot.get("limits") or {}
+        origin_counts = {"ast": 0, "semantic": 0, "external": 0, "unknown": 0}
+        for node in nodes:
+            if node.get("external") or node.get("type") == "external":
+                origin_counts["external"] += 1
+            elif node.get("_origin") == "ast":
+                origin_counts["ast"] += 1
+            elif node.get("_origin") == "semantic":
+                origin_counts["semantic"] += 1
+            else:
+                origin_counts["unknown"] += 1
+        capabilities = {"json_mode": None, "vision": None}
+        if backend:
+            try:
+                from graphify.llm import _backend_supports_vision, _json_mode_enabled
+                capabilities = {
+                    "json_mode": bool(_json_mode_enabled(backend)),
+                    "vision": bool(_backend_supports_vision(backend)),
+                }
+            except Exception:  # noqa: BLE001 - capability probe is advisory
+                pass
+        artifacts = {
+            name: (value if isinstance(value, dict) else _artifact(value, "graphify extract"))
+            for name, value in (artifacts or {}).items()
+        }
         receipt = build_receipt(
-            command="extract",
-            graphify={"version": _graphify_version(), "git_revision": revision},
+            producer={
+                "tool": "graphify",
+                "command": "extract",
+                "version": _graphify_version(),
+                "git_revision": revision,
+            },
             repository={
                 "root": str(target),
                 "revision": revision,
@@ -1233,6 +1266,7 @@ def _emit_extract_receipt(
                 "code_only": bool(code_only),
                 "backend": backend,
                 "model": model,
+                "capabilities": capabilities,
             },
             token_budgets={
                 "chunk_budget": token_budget,
@@ -1283,6 +1317,7 @@ def _emit_extract_receipt(
                 "identity_collisions": identity_collisions,
                 "provenance_violations": provenance_violations,
                 "rejected_records": rejected,
+                "origin_counts": origin_counts,
             },
             coverage={
                 "files_dispatched": dispatched,
@@ -1307,8 +1342,7 @@ def _emit_extract_receipt(
             details={"budget_usage": _budget_snapshot} if _budget_snapshot else None,
             limitations=[
                 "inference_seconds unavailable: the backend does not expose "
-                "per-request telemetry on this path",
-                "retry classifications are not yet instrumented per chunk",
+                "per-request inference duration on this path",
             ],
         )
         write_receipt(receipt, graphify_out)
@@ -2985,6 +3019,89 @@ def dispatch_command(cmd: str) -> None:
                     print("    hubs: " + ", ".join(
                         f"{h['label']} ({h['degree']})" for h in row["hub_members"]
                     ))
+    elif cmd == "receipt":
+        # Consumer surface for the versioned experiment receipt (G14): show the
+        # latest validated receipt or validate one file, with documented exits.
+        from graphify.receipt import load_latest_receipt, validate_receipt
+        args = sys.argv[2:]
+        graph_path = Path(_default_graph_path())
+        as_json = False
+        validate_path: Path | None = None
+        i = 0
+        while i < len(args):
+            if args[i] == "--graph" and i + 1 < len(args):
+                graph_path = Path(args[i + 1]); i += 2
+            elif args[i].startswith("--graph="):
+                graph_path = Path(args[i].split("=", 1)[1]); i += 1
+            elif args[i] == "--json":
+                as_json = True; i += 1
+            elif args[i] == "--validate" and i + 1 < len(args):
+                validate_path = Path(args[i + 1]); i += 2
+            elif args[i].startswith("--validate="):
+                validate_path = Path(args[i].split("=", 1)[1]); i += 1
+            else:
+                print(f"error: unknown receipt option {args[i]}", file=sys.stderr)
+                sys.exit(1)
+        if validate_path is not None:
+            try:
+                data = json.loads(validate_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(f"error: could not read receipt {validate_path}: {exc}", file=sys.stderr)
+                sys.exit(1)
+            errors = validate_receipt(data)
+            if errors:
+                print(f"invalid receipt: {validate_path}", file=sys.stderr)
+                for error in errors[:20]:
+                    print(f"  - {error}", file=sys.stderr)
+                sys.exit(1)
+            print(f"valid receipt: {validate_path} ({data.get('schema')})")
+            sys.exit(0)
+        receipt = load_latest_receipt(graph_path.parent)
+        if receipt is None:
+            print(
+                f"error: no valid receipt under {graph_path.parent / 'receipts'}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if as_json:
+            print(json.dumps(receipt, indent=2, ensure_ascii=False))
+        else:
+            producer = receipt.get("producer") or {}
+            publication = receipt.get("publication") or {}
+            graph = receipt.get("graph") or {}
+            coverage = receipt.get("coverage") or {}
+            inference = receipt.get("inference") or {}
+            print(f"Receipt: {receipt.get('run_id')} ({receipt.get('schema')})")
+            print(f"  generated: {receipt.get('generated_at')}")
+            print(
+                f"  producer: {producer.get('tool')} {producer.get('version') or '-'} "
+                f"({producer.get('command') or '-'}) @ {producer.get('git_revision') or '-'}"
+            )
+            print(
+                f"  publication: {publication.get('outcome') or '-'} "
+                f"(previous graph preserved: {publication.get('previous_graph_preserved')})"
+            )
+            print(
+                f"  graph: {graph.get('nodes_before')} -> {graph.get('nodes_after')} nodes, "
+                f"{graph.get('edges_before')} -> {graph.get('edges_after')} edges"
+            )
+            origins = graph.get("origin_counts") or {}
+            if any(value is not None for value in origins.values()):
+                print("  origins: " + ", ".join(f"{k}={v}" for k, v in origins.items()))
+            print(
+                f"  coverage: dispatched={coverage.get('files_dispatched')} "
+                f"covered={coverage.get('files_covered')} "
+                f"partial={coverage.get('files_partial')} "
+                f"uncovered={coverage.get('files_uncovered')} "
+                f"ratio={coverage.get('ratio')}"
+            )
+            print(
+                f"  inference: {inference.get('input_tokens')} in / "
+                f"{inference.get('output_tokens')} out; "
+                f"retries={receipt.get('retry_classifications') or {}}"
+            )
+            print(f"  limitations: {len(receipt.get('limitations') or [])}")
+        sys.exit(0)
     elif cmd in ("cycles", "import-cycles", "import_cycles"):
         from graphify.affected import load_graph
         from graphify.analyze import find_import_cycles, format_import_cycles_text

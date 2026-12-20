@@ -12,7 +12,7 @@ from graphify import receipt as rc
 def test_template_is_complete_and_empty():
     template = rc.receipt_template()
     required = {
-        "schema", "run_id", "generated_at", "command", "graphify", "repository",
+        "schema", "run_id", "generated_at", "producer", "repository",
         "extraction", "token_budgets", "inventory", "cache", "chunks", "slices",
         "retry_classifications", "inference", "timing", "graph", "coverage",
         "publication", "artifacts", "limitations", "details",
@@ -28,7 +28,7 @@ def test_template_is_complete_and_empty():
 def test_build_merges_sections_and_metadata():
     stamp = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
     receipt = rc.build_receipt(
-        run_id="run-1", generated_at=stamp, command="extract",
+        run_id="run-1", generated_at=stamp, producer={"command": "extract"},
         graph={"nodes_after": 10},
         inference={"input_tokens": 100, "output_tokens": 20},
         limitations=["backend telemetry unavailable"],
@@ -57,7 +57,7 @@ def test_run_id_is_sortable_and_path_safe():
 
 
 def test_write_and_load_latest(tmp_path):
-    receipt = rc.build_receipt(run_id="run-42", command="extract")
+    receipt = rc.build_receipt(run_id="run-42", producer={"command": "extract"})
     path = rc.write_receipt(receipt, tmp_path)
 
     assert path == tmp_path / rc.RECEIPTS_DIR / "run-42.json"
