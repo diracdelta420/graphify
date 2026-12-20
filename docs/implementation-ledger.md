@@ -430,3 +430,82 @@ SSH key (`Permission denied (publickey)`), and the HTTPS credential store holds
 only gitea credentials. No force-push, remote switch or credential hunt was
 attempted. The development branch is durable locally; `git push -u origin
 reliability/g05-g16` completes publication once a key/token is present.
+
+
+## Continuation: receipt contract, evaluation and integrity (2026-12-20)
+
+Base for this continuation: `76351b03` on `reliability/g05-g16`.
+
+### Remote state
+
+Confirmed through the public GitHub API (this shell still cannot authenticate):
+the repository has exactly one branch, `v8` @ `21217f91aa4f`. The development
+branch has **not** been pushed. No force-push or alternate remote was used.
+
+### G14 - receipt contract resolved
+
+- `producer` replaces the loose top-level `command`/`graphify` fields: tool,
+  command, version and Git revision.
+- `artifacts` entries carry tool provenance: `{path, producer, status}` with a
+  closed status vocabulary (`written`/`skipped`/`failed`).
+- `graph.origin_counts` hands the extraction provenance forward
+  (AST/semantic/external/unknown), and `extraction.capabilities` records the
+  backend's JSON-mode/vision capability.
+- `validate_receipt` is the single consumer check: exact field set (unknown
+  fields rejected), JSON scalars only, closed publication-outcome and artifact
+  vocabularies, ISO timestamps, non-negative counters, valid run ids.
+  `build_receipt` refuses invalid receipts, `write_receipt` never persists one,
+  and `load_latest_receipt` ignores schema-drifted files with a diagnostic.
+- `graphify receipt [--graph PATH] [--json] [--validate PATH]` is the consumer
+  surface (exit 0 valid, 1 missing/corrupt/invalid).
+- Tests: `test_receipt.py`, `test_receipt_validation.py` (valid + 12 invalid
+  shapes), `test_receipt_cli.py`, `test_extract_cost_ledger.py`.
+
+### G11 - like-for-like retrieval A/B
+
+Same graph (26,853 nodes), same fixed case set, K=10, only the ranking features
+toggled:
+
+| Configuration | recall@10 | precision@10 | MRR | token overhead |
+|---|---:|---:|---:|---:|
+| intent + entry point | **0.950** | **0.240** | **0.830** | **126.25** |
+| entry point only | 0.850 | 0.220 | 0.730 | 278.91 |
+| intent only | 0.750 | 0.170 | 0.730 | 287.39 |
+| neither | 0.650 | 0.150 | 0.630 | 440.05 |
+
+Both features contribute independently; together they are best on every
+metric. `scripts/retrieval_benchmark.py --no-intent/--no-entry` reproduces it.
+
+### G05-G08 - bounded real-model evaluation prepared
+
+`scripts/semantic_model_eval.py` is a local-only, dry-run-by-default harness:
+frozen corpus digest, hard request/token/time budgets, one worker, retry and
+attribution metrics, standalone JSON report, no graph rewrite, and a refusal of
+cloud endpoints (and of `claude-cli`, whose endpoint is not inspectable). A
+live llama-server is running on this host but is not owned by this session, so
+no inference was sent to it (GPU contention / interference rule); the dry-run
+plan against it is recorded below.
+
+```
+corpus: 6 files, digest 623127ccd7d76c2d
+backend: openai / qwen3-4b @ http://localhost:8080/v1
+limits: max_requests=8, max_tokens=20000, max_seconds=300, chunk_budget=4096, concurrency=1
+mode: dry-run (no model call)
+```
+
+### G04/G16 - integrity invariants
+
+`test_graph_integrity_invariants.py` pins unique ids, resolvable edge and
+hyperedge endpoints, mention-vs-definition precedence, persistence of parallel,
+reciprocal and distinct-relation links, and a zero-hard-problem provenance audit
+of the exported payload.
+
+### Final gates (revision `0c72837f`)
+
+| Gate | Command | Result |
+|---|---|---|
+| Non-serial | `pytest -n 2 -m "not serial"` | `13463 passed, 121 skipped, 5 xfailed`, 0 failed (8:22) |
+| Serial | `pytest -m serial` | `293 passed, 3 skipped`, 0 failed (1:48) |
+
+Both gates ran on the exact code revision `0c72837f`; the only later commit is
+this documentation.
