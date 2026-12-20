@@ -87,7 +87,10 @@ def _estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
-def run(graph_path: Path, cases: list[dict], k: int) -> dict:
+def run(
+    graph_path: Path, cases: list[dict], k: int, *,
+    use_intent: bool = True, use_entry: bool = True,
+) -> dict:
     from graphify.serve import (
         _entry_point_priority,
         _intent_priority,
@@ -105,9 +108,12 @@ def run(graph_path: Path, cases: list[dict], k: int) -> dict:
     for case in cases:
         terms = _query_terms(case["question"])
         why = bool(set(_search_tokens(case["question"])) & _QUERY_WHY_WORDS)
-        priority = dict(_entry_point_priority(G, terms))
-        for nid, bonus in _intent_priority(G, terms, case["question"]).items():
-            priority[nid] = priority.get(nid, 0.0) + bonus
+        priority: dict[str, float] = {}
+        if use_entry:
+            priority.update(_entry_point_priority(G, terms))
+        if use_intent:
+            for nid, bonus in _intent_priority(G, terms, case["question"]).items():
+                priority[nid] = priority.get(nid, 0.0) + bonus
         ranked = _score_query(
             G, terms, collect_per_term_seeds=False,
             path_weight=_query_path_weight(terms, rationale_intent=why),
@@ -162,6 +168,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cases", help="JSON file with a list of cases")
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--no-intent", action="store_true",
+                        help="disable relational-intent promotion (A/B)")
+    parser.add_argument("--no-entry", action="store_true",
+                        help="disable packaging entry-point priority (A/B)")
     args = parser.parse_args(argv)
 
     graph_path = Path(args.graph)
@@ -175,7 +185,10 @@ def main(argv: list[str] | None = None) -> int:
             print("error: --cases must hold a non-empty JSON list", file=sys.stderr)
             return 2
         cases = loaded
-    result = run(graph_path, cases, max(1, args.k))
+    result = run(
+        graph_path, cases, max(1, args.k),
+        use_intent=not args.no_intent, use_entry=not args.no_entry,
+    )
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
