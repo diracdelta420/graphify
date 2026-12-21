@@ -509,3 +509,58 @@ of the exported payload.
 
 Both gates ran on the exact code revision `0c72837f`; the only later commit is
 this documentation.
+
+
+## Handoff resolution: producer revision attribution + receipt v1 break (2026-12-21)
+
+Source handoffs: `/home/shaun/dev/platform-acceptance/handoffs/`
+(`HANDOFF-graphify-producer-revision-attribution.md`,
+`HANDOFF-graphify-receipt-v1-field-break.md`,
+`HANDOFF-orchestrator-graphify-receipt-consumer.md`).
+
+### Producer attribution
+
+`producer.git_revision` was `_git_head(cwd=target)` - the corpus commit under a
+tool field, and null for a non-Git corpus even from a checkout. New
+`graphify/provenance.py::producer_identity()` resolves the IMPLEMENTATION:
+
+- source checkout: Git HEAD of the checkout containing `graphify/`, with a
+  hard stop at `site-packages`/`dist-packages` so an enclosing project's
+  `.git` can never be borrowed;
+- installed package: PEP 610 `direct_url.json` (`vcs_info.commit_id`, or an
+  `archive_info`/`dir_info` qualifier);
+- frozen source archive: `.git_archival.txt` node when present;
+- otherwise `git_revision: null` with `source` `installed`/`unknown`.
+
+`repository.revision` remains the corpus commit. The function never receives
+the corpus, so substitution is impossible by construction.
+
+### Receipt versioning
+
+The incompatible field-set change is now explicitly versioned:
+`graphify.receipt/v2` is current, the frozen `graphify.receipt/v1` template
+stays readable through `validate_receipt`/`load_latest_receipt`, and
+`migrate_receipt_v1_to_v2()` is the validated explicit migration. It drops
+v1's corpus revision rather than laundering it into producer provenance.
+
+### Cross-component coordination
+
+- platform-acceptance consumer tests updated to v2, producer/corpus
+  distinction un-xfailed, legacy v1 readability + migration added:
+  **12 passed** against this checkout
+  (`XREPO_GRAPHIFY_REPO=/home/shaun/dev/graphify`).
+- `GRAPHIFY_CONTRACT.md` updated with the versioning policy and attribution.
+- Orchestrator adapter now loads `receipts/latest.json` through Graphify's
+  validator when available and attaches it to its local receipt (no competing
+  schema), on branch `reliability/graphify-receipt-consumer` @ `4d0604b`
+  (not merged to master). Its Graphify adapter tests: **5 passed** with
+  `PYTHONPATH=/home/shaun/dev/graphify`.
+- Handoff statuses updated to RESOLVED.
+
+### Tests added
+
+`tests/test_producer_identity.py` (separate producer/corpus repos, non-Git
+corpus, installed package inside a Git project, PEP 610 vcs/archive, git
+archive export, end-to-end dual attribution) and
+`tests/test_receipt_legacy_v1.py` (legacy validation/loading, v2 dispatch,
+migration, no revision laundering).
