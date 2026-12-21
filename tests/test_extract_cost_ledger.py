@@ -140,7 +140,7 @@ def test_each_extract_run_writes_a_versioned_receipt(monkeypatch, setup):
     latest = json.loads((receipts / "latest.json").read_text(encoding="utf-8"))
     run_files = [p for p in receipts.glob("*.json") if p.name != "latest.json"]
     assert len(run_files) == 1
-    assert latest["schema"] == "graphify.receipt/v1"
+    assert latest["schema"] == "graphify.receipt/v2"
     assert latest["producer"]["command"] == "extract"
     assert latest["producer"]["version"]
     assert latest["extraction"]["backend"] == "claude"

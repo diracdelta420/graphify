@@ -35,7 +35,8 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-RECEIPT_SCHEMA = "graphify.receipt/v1"
+RECEIPT_SCHEMA_V1 = "graphify.receipt/v1"  # legacy shape, still readable
+RECEIPT_SCHEMA = "graphify.receipt/v2"      # current shape
 RECEIPTS_DIR = "receipts"
 LATEST_RECEIPT = "latest.json"
 
@@ -52,6 +53,9 @@ PUBLICATION_OUTCOMES = frozenset({
 })
 
 _ARTIFACT_STATUSES = frozenset({"written", "skipped", "failed"})
+PRODUCER_SOURCES = frozenset({
+    "checkout", "vcs-install", "archive", "installed", "unknown",
+})
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -87,6 +91,8 @@ def receipt_template() -> dict:
             "command": None,
             "version": None,
             "git_revision": None,
+            # checkout | vcs-install | archive | installed | unknown
+            "source": None,
         },
         "repository": {
             "root": None,
@@ -192,6 +198,112 @@ def receipt_template() -> dict:
     }
 
 
+
+def receipt_template_v1() -> dict:
+    """The FROZEN legacy ``graphify.receipt/v1`` shape.
+
+    Kept verbatim so receipts written before the v2 contract stay readable
+    (HANDOFF-graphify-receipt-v1-field-break). Do not add fields here: a new
+    field belongs to v2 (or a later schema).
+    """
+    return {
+        "schema": RECEIPT_SCHEMA_V1,
+        "run_id": None,
+        "generated_at": None,
+        "command": None,
+        "graphify": {
+            "version": None,
+            "git_revision": None,
+        },
+        "repository": {
+            "root": None,
+            "revision": None,
+            "corpus_fingerprint": None,
+        },
+        "extraction": {
+            "mode": None,
+            "deep": None,
+            "code_only": None,
+            "backend": None,
+            "model": None,
+            "prompt_version": None,
+            "schema_version": None,
+        },
+        "token_budgets": {
+            "chunk_budget": None,
+            "max_input_tokens": None,
+            "max_output_tokens": None,
+            "context_safety_margin": None,
+            "max_retry_depth": None,
+            "max_concurrency": None,
+        },
+        "inventory": {
+            "total": None,
+            "code": None,
+            "document": None,
+            "paper": None,
+            "image": None,
+            "video": None,
+        },
+        "cache": {
+            "ast_hits": None,
+            "ast_misses": None,
+            "semantic_hits": None,
+            "semantic_misses": None,
+        },
+        "chunks": {
+            "planned": None,
+            "executed": None,
+            "succeeded": None,
+            "failed": None,
+        },
+        "slices": {
+            "succeeded": None,
+            "failed": None,
+        },
+        "retry_classifications": {},
+        "inference": {
+            "requests": None,
+            "input_tokens": None,
+            "output_tokens": None,
+            "estimated_input_tokens": None,
+            "estimated_output_tokens": None,
+            "inference_seconds": None,
+        },
+        "timing": {
+            "started_at": None,
+            "finished_at": None,
+            "wall_seconds": None,
+        },
+        "graph": {
+            "nodes_before": None,
+            "nodes_after": None,
+            "edges_before": None,
+            "edges_after": None,
+            "added": None,
+            "removed": None,
+            "replaced": None,
+            "identity_collisions": None,
+            "provenance_violations": None,
+            "rejected_records": None,
+        },
+        "coverage": {
+            "files_dispatched": None,
+            "files_covered": None,
+            "files_partial": None,
+            "files_uncovered": None,
+            "ratio": None,
+        },
+        "publication": {
+            "outcome": None,
+            "reason": None,
+            "previous_graph_preserved": None,
+        },
+        "artifacts": {},
+        "limitations": [],
+        "details": {},
+    }
+
 def _sections() -> frozenset[str]:
     return frozenset(
         key for key, value in receipt_template().items() if isinstance(value, dict)
@@ -288,8 +400,66 @@ def _non_negative(value, path: str, errors: list[str]) -> None:
         errors.append(f"{path}: expected a non-negative integer, got {value!r}")
 
 
+def _validate_v1(receipt) -> list[str]:
+    """Legacy v1 receipts stay READABLE, never re-tightened.
+
+    v1 was frozen with ``command``/``graphify``; producers later drifted
+    within v1 (a ``producer`` block), which is exactly why v2 exists. Both
+    historical spellings are accepted, the old core fields are required, and
+    unknown fields are tolerated: a consumer's job with legacy evidence is to
+    read it, not to retroactively change a frozen contract.
+    """
+    errors: list[str] = []
+    if not isinstance(receipt.get("run_id"), str) or not receipt["run_id"]:
+        errors.append("run_id: missing")
+    if "producer" in receipt:
+        producer = receipt["producer"]
+        if not isinstance(producer, dict) or producer.get("tool") != "graphify":
+            errors.append("producer.tool: expected 'graphify'")
+    else:
+        if "command" not in receipt:
+            errors.append("command: missing (legacy v1)")
+        if not isinstance(receipt.get("graphify"), dict):
+            errors.append("graphify: missing (legacy v1)")
+    for key in ("repository", "extraction", "inventory", "publication"):
+        if not isinstance(receipt.get(key), dict):
+            errors.append(f"{key}: missing")
+    try:
+        json.dumps(receipt, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        errors.append(f"receipt is not JSON-serializable: {exc}")
+    return errors
+
+
 def validate_receipt(receipt) -> list[str]:
     """Consumer-side validation of one receipt. Returns [] when valid.
+
+    Dispatches on ``schema``: the current v2 contract is strict (exact field
+    set, types, enums), the legacy v1 contract is read leniently so evidence
+    written before the v2 bump never becomes unreadable.
+    """
+    if not isinstance(receipt, dict):
+        return [f"receipt: expected object, got {type(receipt).__name__}"]
+    schema = receipt.get("schema")
+    if schema == RECEIPT_SCHEMA:
+        return _validate_v2(receipt)
+    if schema == RECEIPT_SCHEMA_V1:
+        return _validate_v1(receipt)
+    return [
+        f"schema: unsupported {schema!r} (expected {RECEIPT_SCHEMA!r} "
+        f"or legacy {RECEIPT_SCHEMA_V1!r})"
+    ]
+
+
+def schema_version(receipt) -> int:
+    """1 or 2 for a known receipt, 0 otherwise."""
+    if not isinstance(receipt, dict):
+        return 0
+    return {RECEIPT_SCHEMA_V1: 1, RECEIPT_SCHEMA: 2}.get(receipt.get("schema"), 0)
+
+
+def _validate_v2(receipt) -> list[str]:
+    """Strict validation of the current v2 contract. Returns [] when valid.
 
     This is the single place that decides whether a file may be handed to an
     experiment adapter: exact schema string, exact field set (unknown fields are
@@ -315,8 +485,12 @@ def validate_receipt(receipt) -> list[str]:
         except ValueError:
             errors.append(f"generated_at: not ISO-8601 ({generated!r})")
     producer = receipt.get("producer")
-    if isinstance(producer, dict) and producer.get("tool") != "graphify":
-        errors.append(f"producer.tool: expected 'graphify', got {producer.get('tool')!r}")
+    if isinstance(producer, dict):
+        if producer.get("tool") != "graphify":
+            errors.append(f"producer.tool: expected 'graphify', got {producer.get('tool')!r}")
+        source = producer.get("source")
+        if source is not None and source not in PRODUCER_SOURCES:
+            errors.append(f"producer.source: unknown {source!r}")
     publication = receipt.get("publication")
     if isinstance(publication, dict):
         outcome = publication.get("outcome")
@@ -358,6 +532,80 @@ def validate_receipt(receipt) -> list[str]:
     except (TypeError, ValueError) as exc:
         errors.append(f"receipt is not JSON-serializable: {exc}")
     return errors
+
+
+def _merge_known(base: dict, extra: dict) -> None:
+    """Deep-merge only keys the contract knows; extras are kept by the caller."""
+    for key, value in extra.items():
+        if key not in base:
+            continue
+        if isinstance(base[key], dict) and isinstance(value, dict):
+            _merge_known(base[key], value)
+        else:
+            base[key] = value
+
+
+def migrate_receipt_v1_to_v2(receipt: dict) -> dict:
+    """Explicit, validated migration of a legacy v1 receipt to v2.
+
+    The one field that is deliberately NOT promoted: v1's
+    ``graphify.git_revision`` was the CORPUS revision (``_git_head(cwd=target)``),
+    so copying it into ``producer.git_revision`` would launder the attribution
+    bug into the new schema. It is dropped (and noted under
+    ``details.migration``) unless it differs from ``repository.revision``, the
+    only case where it can be evidence of something else.
+    """
+    if not isinstance(receipt, dict) or receipt.get("schema") != RECEIPT_SCHEMA_V1:
+        raise ValueError(f"not a {RECEIPT_SCHEMA_V1} receipt")
+    legacy_errors = _validate_v1(receipt)
+    if legacy_errors:
+        raise ValueError("invalid legacy receipt: " + "; ".join(legacy_errors))
+
+    migrated = receipt_template()
+    extras: dict = {}
+    for key, value in receipt.items():
+        if key in ("schema", "command", "graphify", "producer"):
+            continue
+        if key in migrated and isinstance(migrated[key], dict) and isinstance(value, dict):
+            _merge_known(migrated[key], value)
+        elif key in migrated:
+            migrated[key] = value
+        else:
+            extras[key] = value
+
+    old_graphify = receipt.get("graphify") if isinstance(receipt.get("graphify"), dict) else {}
+    old_producer = receipt.get("producer") if isinstance(receipt.get("producer"), dict) else {}
+    repository = receipt.get("repository") if isinstance(receipt.get("repository"), dict) else {}
+    corpus_revision = repository.get("revision")
+    claimed = old_producer.get("git_revision") or old_graphify.get("git_revision")
+    producer_revision = claimed if claimed and claimed != corpus_revision else None
+    migrated["producer"] = {
+        "tool": "graphify",
+        "command": old_producer.get("command") or receipt.get("command"),
+        "version": old_producer.get("version") or old_graphify.get("version"),
+        "git_revision": producer_revision,
+        "source": old_producer.get("source") or ("checkout" if producer_revision else "unknown"),
+    }
+
+    artifacts: dict = {}
+    for name, value in (receipt.get("artifacts") or {}).items():
+        if isinstance(value, dict) and {"path", "producer", "status"} <= set(value):
+            artifacts[name] = value
+        else:
+            artifacts[name] = {
+                "path": str(value), "producer": "graphify", "status": "written",
+            }
+    migrated["artifacts"] = artifacts
+    migrated["details"].setdefault("migration", {})["from"] = RECEIPT_SCHEMA_V1
+    if claimed and producer_revision is None:
+        migrated["details"]["migration"]["dropped_corpus_revision_as_producer"] = claimed
+    if extras:
+        migrated["details"].setdefault("v1_extra", {}).update(extras)
+
+    errors = validate_receipt(migrated)
+    if errors:
+        raise ValueError("migrated receipt is invalid: " + "; ".join(errors))
+    return migrated
 
 
 def load_receipt(path: str | Path) -> dict | None:

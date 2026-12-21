@@ -1189,6 +1189,7 @@ def _emit_extract_receipt(
             corpus_fingerprint,
             write_receipt,
         )
+        from graphify.provenance import producer_identity
         from graphify.watch import _git_head
         from graphify.export import _graphify_version
 
@@ -1221,7 +1222,11 @@ def _emit_extract_receipt(
         ratio = round(covered / dispatched, 4) if dispatched and covered is not None else None
         planned = stats.get("chunks_planned")
         executed = stats.get("chunks_executed")
+        # Two different revisions: the corpus being extracted and the Graphify
+        # implementation doing the extracting. The producer is anchored to the
+        # package location, never to the corpus (HANDOFF-producer-revision).
         revision = _git_head(cwd=target)
+        producer = producer_identity(version=_graphify_version())
         _budget_snapshot = stats.get("budget") or {}
         _budget_limits = _budget_snapshot.get("limits") or {}
         origin_counts = {"ast": 0, "semantic": 0, "external": 0, "unknown": 0}
@@ -1249,12 +1254,7 @@ def _emit_extract_receipt(
             for name, value in (artifacts or {}).items()
         }
         receipt = build_receipt(
-            producer={
-                "tool": "graphify",
-                "command": "extract",
-                "version": _graphify_version(),
-                "git_revision": revision,
-            },
+            producer={**producer, "command": "extract"},
             repository={
                 "root": str(target),
                 "revision": revision,

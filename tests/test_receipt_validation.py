@@ -49,7 +49,7 @@ def _invalid(mutate) -> list[str]:
 @pytest.mark.parametrize("mutate, expected", [
     (lambda r: r.pop("producer"), "producer: missing"),
     (lambda r: r.update(surprise=1), "surprise: unknown field"),
-    (lambda r: r.__setitem__("schema", "graphify.receipt/v2"), "schema:"),
+    (lambda r: r.__setitem__("schema", "graphify.receipt/v9"), "schema:"),
     (lambda r: r.__setitem__("run_id", "bad id/with slash"), "run_id:"),
     (lambda r: r.__setitem__("generated_at", "not-a-date"), "generated_at:"),
     (lambda r: r["publication"].__setitem__("outcome", "maybe"), "publication.outcome:"),
