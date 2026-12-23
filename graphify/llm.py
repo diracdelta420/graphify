@@ -453,6 +453,8 @@ class _RunBudget:
         self.tokens = 0
         self.retry_tokens = 0
         self.reason: str | None = None
+        # Completion metrics: why each request stopped (stop/length/hollow/...).
+        self.finish_reasons: dict[str, int] = {}
 
     def elapsed(self) -> float:
         return time.monotonic() - self._started
@@ -478,12 +480,25 @@ class _RunBudget:
     def charge(self, result: dict, *, retry: bool = False) -> str | None:
         """Account one completed request, then report exhaustion."""
         used = int(result.get("input_tokens") or 0) + int(result.get("output_tokens") or 0)
+        finish = str(result.get("finish_reason") or "unknown")
         with self._lock:
             self.requests += 1
             self.tokens += used
             if retry:
                 self.retry_tokens += used
+            self.finish_reasons[finish] = self.finish_reasons.get(finish, 0) + 1
         return self.check()
+
+    def remaining_tokens(self) -> int | None:
+        """Tokens this budget can still spend, None when unlimited."""
+        if self.max_tokens is None:
+            return None
+        return max(0, self.max_tokens - self.tokens)
+
+    def can_afford(self, tokens: int) -> bool:
+        """Whether a request estimated at ``tokens`` fits the remaining budget."""
+        remaining = self.remaining_tokens()
+        return remaining is None or tokens <= remaining
 
     def snapshot(self) -> dict:
         """JSON-safe state for the run receipt."""
@@ -500,6 +515,7 @@ class _RunBudget:
                 "retry_tokens": self.retry_tokens,
                 "seconds": round(self.elapsed(), 3),
             },
+            "finish_reasons": dict(self.finish_reasons),
             "exhausted": self.check(),
         }
 
@@ -560,6 +576,132 @@ def _looks_like_unsupported_response_format(exc: BaseException) -> bool:
         or "json mode" in text
         or "format" in text and "json" in text
     )
+
+
+def _resolve_context_window(backend: str | None = None) -> int | None:
+    """Total context tokens the backend/model accepts, if configured.
+
+    ``GRAPHIFY_CONTEXT_WINDOW`` wins, then the backend config's
+    ``context_window`` (settable per custom provider in ``providers.json``).
+    ``None`` means unknown - the historical behaviour where only
+    ``--token-budget`` bounds the input.
+    """
+    raw = os.environ.get("GRAPHIFY_CONTEXT_WINDOW", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+        print(
+            f"[graphify] GRAPHIFY_CONTEXT_WINDOW={raw!r} is not a positive "
+            "integer; ignoring it.",
+            file=sys.stderr,
+        )
+    configured = (BACKENDS.get(backend or "") or {}).get("context_window")
+    if isinstance(configured, int) and configured > 0:
+        return configured
+    return None
+
+
+def _completion_ceiling(backend: str | None = None) -> int:
+    """Configured completion ceiling (reasoning + answer share it)."""
+    cfg = BACKENDS.get(backend or "") or {}
+    return _resolve_max_tokens(
+        cfg.get("max_completion_tokens") or cfg.get("max_tokens", 8192)
+    )
+
+
+def _request_input_budget(backend: str | None, model: str | None = None) -> int | None:
+    """Prompt-token budget derived from the model's context window.
+
+    ``window - completion ceiling - safety margin - system prompt``. The system
+    prompt is sent with every request, so it is part of the input the window
+    must hold; the completion ceiling covers reasoning as well as the answer.
+    Returns None when no context window is configured.
+    """
+    window = _resolve_context_window(backend)
+    if window is None:
+        return None
+    output = _completion_ceiling(backend)
+    margin = _resolve_context_safety_margin()
+    system = _estimate_prompt_tokens(_extraction_system())
+    budget = window - output - margin - system
+    if budget <= 0:
+        raise ValueError(
+            f"context window {window} cannot hold completion ceiling {output} "
+            f"+ safety margin {margin} + system prompt {system} tokens. "
+            "Raise GRAPHIFY_CONTEXT_WINDOW or lower GRAPHIFY_MAX_OUTPUT_TOKENS."
+        )
+    return budget
+
+
+_REASONING_LEVELS = ("minimal", "low", "medium", "high")
+
+
+def _resolve_reasoning_effort(
+    backend: str | None,
+    model: str | None = None,
+    default: str | None = None,
+) -> str | None:
+    """Reasoning effort for this backend/model.
+
+    ``GRAPHIFY_REASONING_EFFORT_<BACKEND>`` wins over the global
+    ``GRAPHIFY_REASONING_EFFORT``, which wins over the backend config default.
+    ``none``/``off``/``omit`` disables the parameter (for models that reject
+    it). An invalid value is reported and the default is kept.
+    """
+    for name, raw in (
+        (f"GRAPHIFY_REASONING_EFFORT_{str(backend or '').upper()}",
+         os.environ.get(f"GRAPHIFY_REASONING_EFFORT_{str(backend or '').upper()}", "").strip()),
+        ("GRAPHIFY_REASONING_EFFORT",
+         os.environ.get("GRAPHIFY_REASONING_EFFORT", "").strip()),
+    ):
+        if not raw:
+            continue
+        value = raw.lower()
+        if value in ("none", "off", "omit"):
+            return None
+        if value in _REASONING_LEVELS:
+            return value
+        print(
+            f"[graphify] {name}={raw!r} is not one of {_REASONING_LEVELS} "
+            f"(or none); ignoring it.",
+            file=sys.stderr,
+        )
+    return default
+
+
+def _resolve_semantic_concurrency(backend: str | None, requested: int | None = None) -> int:
+    """Concurrent semantic chunks: env > CLI > backend-safety default.
+
+    ``GRAPHIFY_SEMANTIC_CONCURRENCY`` overrides the CLI value. Ollama and
+    claude-cli stay serial unless explicitly opted in (they share one model /
+    session), which is a correctness default, not a preference.
+    """
+    value = requested
+    raw = os.environ.get("GRAPHIFY_SEMANTIC_CONCURRENCY", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = 0
+        if parsed > 0:
+            value = parsed
+        else:
+            print(
+                f"[graphify] GRAPHIFY_SEMANTIC_CONCURRENCY={raw!r} is not a "
+                "positive integer; ignoring it.",
+                file=sys.stderr,
+            )
+    if value is None:
+        value = 4
+    if backend == "ollama" and os.environ.get("GRAPHIFY_OLLAMA_PARALLEL", "").strip() != "1":
+        value = 1
+    if backend == "claude-cli" and os.environ.get("GRAPHIFY_CLAUDE_CLI_PARALLEL", "").strip() != "1":
+        value = 1
+    return max(1, int(value))
 
 
 def _openai_max_tokens_kwarg(backend: str, max_tokens: int) -> dict[str, int]:
@@ -1959,8 +2101,19 @@ def _ollama_request_extras(user_message: str, max_completion_tokens: int,
     # of the ~760 tokens the extraction prompt really takes.
     estimated_input = _estimate_prompt_tokens(user_message) + _estimate_prompt_tokens(system_prompt)
     safety_margin = _resolve_context_safety_margin()
-    auto_num_ctx = min(estimated_input + max_completion_tokens + safety_margin, 131072)
-    auto_num_ctx = max(auto_num_ctx, 8192)
+    # The configured context window is a ceiling, not a suggestion: never
+    # allocate (or let Ollama default to) more than the model actually has.
+    window = _resolve_context_window("ollama")
+    ceiling = window if window is not None else 131072
+    if window is not None and estimated_input + max_completion_tokens > window:
+        print(
+            f"[graphify] warning: estimated input {estimated_input} + completion "
+            f"{max_completion_tokens} exceeds the configured context window "
+            f"{window}; the chunk should have been split before dispatch.",
+            file=sys.stderr,
+        )
+    auto_num_ctx = min(estimated_input + max_completion_tokens + safety_margin, ceiling)
+    auto_num_ctx = max(auto_num_ctx, min(8192, ceiling))
     if num_ctx_raw:
         try:
             num_ctx = int(num_ctx_raw)
@@ -2687,6 +2840,7 @@ def extract_files_direct(
     deep_mode: bool = False,
     budget: "_RunBudget | None" = None,
     budget_retry: bool = False,
+    output_token_limit: int | None = None,
 ) -> dict:
     """Extract semantic nodes/edges from a list of files using the given backend.
 
@@ -2761,7 +2915,18 @@ def extract_files_direct(
     image_refs = _build_image_refs(image_files, root, read_bytes=read_bytes) if image_files else []
     if image_refs and not vision:
         image_refs = _strip_pixels(image_refs)
-    max_out = _resolve_max_tokens(cfg.get("max_tokens", 8192))
+    # One completion ceiling for every backend: max_completion_tokens wins over
+    # max_tokens, env overrides both, and a caller-provided limit (the run
+    # budget's remaining tokens) caps it so an output can never overshoot the
+    # campaign budget it was admitted under.
+    max_out = _resolve_max_tokens(
+        cfg.get("max_completion_tokens") or cfg.get("max_tokens", 8192)
+    )
+    if output_token_limit is not None:
+        max_out = max(1, min(max_out, int(output_token_limit)))
+    reasoning_effort = _resolve_reasoning_effort(
+        backend, mdl, cfg.get("reasoning_effort")
+    )
 
     if backend == "claude":
         result = _call_claude(key, mdl, user_msg, max_tokens=max_out, deep_mode=deep_mode, images=image_refs)
@@ -2792,14 +2957,8 @@ def extract_files_direct(
             mdl,
             user_msg,
             temperature=_resolve_temperature(cfg.get("temperature", 0), mdl),
-            reasoning_effort=cfg.get("reasoning_effort"),
-            # Honour max_completion_tokens (gemini) or the older max_tokens key
-            # (ollama/deepseek/kimi/openai) -- most openai-compat configs define the
-            # latter, so reading only max_completion_tokens silently capped their
-            # output at the 8192 fallback and truncated deep-mode JSON (#1365).
-            max_completion_tokens=_resolve_max_tokens(
-                cfg.get("max_completion_tokens") or cfg.get("max_tokens", 8192)
-            ),
+            reasoning_effort=reasoning_effort,
+            max_completion_tokens=max_out,
             backend=backend,
             deep_mode=deep_mode,
             images=image_refs,
@@ -3324,23 +3483,37 @@ def _extract_with_adaptive_retry_impl(
                     return bisect_slice(fs)
         return None
 
-    if budget is not None and (reason := budget.check()):
-        _count("budget_exhausted")
-        print(
-            f"[graphify] semantic budget exhausted before dispatching "
-            f"{len(chunk)} file(s): {reason}",
-            file=sys.stderr,
-        )
-        return {
-            "nodes": [], "edges": [], "hyperedges": [],
-            "input_tokens": 0, "output_tokens": 0, "model": model,
-            "finish_reason": "stop", "_partial_files": _chunk_partial_files(chunk),
-            "_budget_exhausted": reason,
-        }
+    if budget is not None:
+        reason = budget.check()
+        if reason is None and budget.max_tokens is not None:
+            # Admission, not just post-hoc accounting: if the estimated prompt
+            # alone does not fit the remaining budget, do not send it.
+            estimated = sum(_estimate_file_tokens(f) for f in chunk)
+            if not budget.can_afford(estimated):
+                reason = (
+                    f"token budget exhausted (estimated input {estimated} > "
+                    f"remaining {budget.remaining_tokens()})"
+                )
+        if reason:
+            _count("budget_exhausted")
+            print(
+                f"[graphify] semantic budget exhausted before dispatching "
+                f"{len(chunk)} file(s): {reason}",
+                file=sys.stderr,
+            )
+            return {
+                "nodes": [], "edges": [], "hyperedges": [],
+                "input_tokens": 0, "output_tokens": 0, "model": model,
+                "finish_reason": "stop", "_partial_files": _chunk_partial_files(chunk),
+                "_budget_exhausted": reason,
+            }
     try:
         result = extract_files_direct(
             chunk, backend=backend, api_key=api_key, model=model, root=root,
             deep_mode=deep_mode, budget=budget, budget_retry=_depth > 0,
+            output_token_limit=(
+                budget.remaining_tokens() if budget is not None else None
+            ),
         )
         # A hollow response is retried as-is, with backoff — see _mark_hollow.
         # Bounded by a fixed number of attempts, so one misbehaving backend
@@ -3372,6 +3545,9 @@ def _extract_with_adaptive_retry_impl(
             result = extract_files_direct(
                 chunk, backend=backend, api_key=api_key, model=model, root=root,
                 deep_mode=deep_mode, budget=budget, budget_retry=True,
+                output_token_limit=(
+                    budget.remaining_tokens() if budget is not None else None
+                ),
             )
             # A byte-identical (or shape-identical) hollow answer proves the
             # failure is persistent, not transient: retrying the same request
@@ -3656,13 +3832,38 @@ def extract_corpus_parallel(
             file=sys.stderr,
         )
     files = [f if isinstance(f, (Path, FileSlice)) else Path(f) for f in files]
+    # Model-aware context: the chunk budget must fit the window the model
+    # actually has, after the completion ceiling (reasoning + answer), safety
+    # margin and system prompt. Without this a 16k-context model is fed
+    # 60k-token chunks and the failure surfaces as a hollow response.
+    _input_budget = _request_input_budget(backend, model)
+    if _input_budget is not None:
+        if token_budget is None or token_budget > _input_budget:
+            print(
+                f"[graphify] chunk budget "
+                f"{token_budget if token_budget is not None else 'legacy'} clamped "
+                f"to {_input_budget} tokens by the "
+                f"{_resolve_context_window(backend)}-token context window",
+                file=sys.stderr,
+            )
+            token_budget = _input_budget
+        print(
+            f"[graphify] context budget: window={_resolve_context_window(backend)} "
+            f"input={_input_budget} output_ceiling={_completion_ceiling(backend)} "
+            f"margin={_resolve_context_safety_margin()}",
+            file=sys.stderr,
+        )
     # Split oversized splittable documents into slices that cover the whole file
-    # before packing, so content past _FILE_CHAR_CAP is extracted instead of
-    # silently dropped (#1369). Files at/under the cap pass through unchanged.
-    files = expand_oversized_files(files, _FILE_CHAR_CAP)
+    # before packing, so content past the cap is extracted instead of silently
+    # dropped (#1369). The cap is the file cap, or what the context window can
+    # hold (tokens -> ~4 chars) when that is smaller: proactive, not reactive.
+    _char_cap = _FILE_CHAR_CAP
+    if _input_budget is not None:
+        _char_cap = min(_FILE_CHAR_CAP, max(2000, _input_budget * 4 - 500))
+    files = expand_oversized_files(files, _char_cap)
     # Then by OUTPUT density: a document that fits the input cap can still be
     # too entity-dense for one completion (G07).
-    files = _plan_dense_documents(files, _resolve_max_tokens(8192))
+    files = _plan_dense_documents(files, _completion_ceiling(backend))
     if token_budget is not None:
         chunks = _pack_chunks_by_tokens(files, token_budget=token_budget)
     else:
@@ -3696,15 +3897,10 @@ def extract_corpus_parallel(
         except Exception as exc:  # noqa: BLE001 — caller-facing surface, log + continue
             return idx, None, exc
 
-    # Ollama serves one request at a time per loaded model on a single GPU.
-    # Four concurrent 60k-token requests cause VRAM pressure and hollow
-    # responses after 3-4 chunks (#798). Force serial unless the user opts in.
-    if backend == "ollama" and os.environ.get("GRAPHIFY_OLLAMA_PARALLEL", "").strip() != "1":
-        max_concurrency = 1
-    # claude-cli shells out to a Claude Code session; parallel subprocesses conflict
-    # over session state. Force serial unless the user explicitly opts in.
-    if backend == "claude-cli" and os.environ.get("GRAPHIFY_CLAUDE_CLI_PARALLEL", "").strip() != "1":
-        max_concurrency = 1
+    # Concurrency is configurable, but Ollama and claude-cli stay serial unless
+    # explicitly opted in: they share one model/session and parallel requests
+    # cause VRAM pressure and hollow responses (#798).
+    max_concurrency = _resolve_semantic_concurrency(backend, max_concurrency)
     # A file split into slices is complete only once every slice has returned
     # (#4943). Checkpointing each slice as it lands stamped the parent's entry
     # complete after its first slice, so an interrupted run served the head of

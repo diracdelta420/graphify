@@ -1229,6 +1229,7 @@ def _emit_extract_receipt(
         producer = producer_identity(version=_graphify_version())
         _budget_snapshot = stats.get("budget") or {}
         _budget_limits = _budget_snapshot.get("limits") or {}
+        _budget_used = _budget_snapshot.get("used") or {}
         origin_counts = {"ast": 0, "semantic": 0, "external": 0, "unknown": 0}
         for node in nodes:
             if node.get("external") or node.get("type") == "external":
@@ -1301,6 +1302,7 @@ def _emit_extract_receipt(
                 ),
             },
             inference={
+                "requests": _budget_used.get("requests"),
                 "input_tokens": merged.get("input_tokens"),
                 "output_tokens": merged.get("output_tokens"),
             },
