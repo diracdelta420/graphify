@@ -564,3 +564,51 @@ corpus, installed package inside a Git project, PEP 610 vcs/archive, git
 archive export, end-to-end dual attribution) and
 `tests/test_receipt_legacy_v1.py` (legacy validation/loading, v2 dispatch,
 migration, no revision laundering).
+
+
+## Model-aware context management (2026-12-23)
+
+### Implementation
+
+Context window, completion ceiling, safety margin and the extraction system
+prompt are one budget (G06/G07):
+
+- `GRAPHIFY_CONTEXT_WINDOW` (or a backend's `context_window`) yields
+  `_request_input_budget = window - completion - margin - system prompt`.
+  Packing, dense-document pre-splitting and the oversized-document character
+  cap all clamp to it. A 16384-context model with an 8192-token generation
+  ceiling gets a 5034-token input budget instead of the 60k default.
+- `_extract_with_adaptive_retry` admits a request only when the estimated
+  prompt fits the remaining run budget, and caps `max_completion_tokens` at
+  the remainder. Previously the budget was charged only after a request, so a
+  nominal 20000-token run could overshoot by a whole request (observed: 21920).
+- `GRAPHIFY_REASONING_EFFORT[_BACKEND]` sets reasoning effort per
+  backend/model (`none` disables the parameter); `GRAPHIFY_SEMANTIC_CONCURRENCY`
+  sets semantic concurrency while Ollama/claude-cli stay serial unless opted in.
+- `_RunBudget` records finish reasons (`stop`/`length`/`hollow`/...) alongside
+  requests, tokens and retry tokens. The receipt surfaces them under
+  `details.budget_usage` and fills `inference.requests`.
+- Partial-result and cache-provenance safeguards are unchanged: budget-exhausted
+  files are marked partial, stay unstamped and are never cached as complete.
+
+### Controlled evaluation evidence (`~/graphify-model-eval-OwV2Yv7K`)
+
+The captured reports show 21920 tokens against a 20000 limit, 0/70 attributed
+nodes, exit 0 despite `budget.exhausted`, and hollow responses at both 32K and
+64K context. Classification:
+
+| Observation | Class | Cause / status |
+|---|---|---|
+| 21920 > 20000 tokens | evaluator + budgeting defect | post-hoc charging with no output cap; fixed by admission + remaining-budget output cap |
+| 0/70 attributed nodes | evaluator defect | relative `source_file` resolved against CWD instead of the corpus root; fixed and regression-tested |
+| 6 supplied files -> 2 inputs | intentional classification, previously unreported | only text documents are semantically evaluated; the plan now lists every excluded file and reason |
+| exit 0 on budget exhaustion | evaluator defect | the harness now reports `status` and exits 1 for exhausted/hollow runs |
+| hollow at 32K and 64K | model/backend output defect | the model returned no graph items with finish_reason stop at both context sizes; the harness now records finish reasons and fails the run |
+
+### Tests
+
+`tests/test_context_management.py` (10) and `tests/test_semantic_model_eval.py`
+(18) cover resolution/validation, the 16384/8192 target arithmetic, packing
+under the context budget, admission refusal, output capping, finish-reason
+metrics, reasoning/concurrency precedence, corpus-root attribution, exclusion
+reporting and exit codes.
